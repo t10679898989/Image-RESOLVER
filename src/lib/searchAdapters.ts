@@ -24,6 +24,8 @@ export interface CandidateImage {
   thumbnailUrl?: string; // Direct image URL of the candidate
   width?: number;
   height?: number;
+  resolutionText?: string;
+  fileSizeBytes?: number;
   similarity?: number;
   title?: string;
   rawScore?: number;
@@ -161,7 +163,8 @@ export class TinEyeAdapter extends SearchAdapter {
               title: r.title,
               width: r.width,
               height: r.height,
-              resolutionText: r.resolutionText
+              resolutionText: r.resolutionText,
+              fileSizeBytes: r.fileSizeBytes
             }))
           };
         } else if (data.error === "service_down") {
@@ -177,7 +180,8 @@ export class TinEyeAdapter extends SearchAdapter {
             engine: this.engineName,
             capability: this.capability,
             status: "blocked",
-            searchPageUrl: String(this.engineName) === "saucenao" ? `https://saucenao.com/search.php?url=${encodeURIComponent(payload.publicUrl)}` : ``, candidates: []
+            searchPageUrl: `https://tineye.com/search?url=${encodeURIComponent(payload.publicUrl)}`,
+            candidates: []
           };
         } else if (data.error === "cloudflare_block") {
           return {
@@ -248,7 +252,8 @@ export class DanbooruAdapter extends SearchAdapter {
             engine: this.engineName,
             capability: this.capability,
             status: "blocked",
-            searchPageUrl: String(this.engineName) === "saucenao" ? `https://saucenao.com/search.php?url=${encodeURIComponent(payload.publicUrl)}` : ``, candidates: []
+            searchPageUrl: `https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(payload.publicUrl)}`,
+            candidates: []
           };
         } else if (data.error === "cloudflare_block") {
           return {
@@ -319,7 +324,8 @@ export class IQDBAdapter extends SearchAdapter {
             engine: this.engineName,
             capability: this.capability,
             status: "blocked",
-            searchPageUrl: String(this.engineName) === "saucenao" ? `https://saucenao.com/search.php?url=${encodeURIComponent(payload.publicUrl)}` : ``, candidates: []
+            searchPageUrl: `https://iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
+            candidates: []
           };
         } else if (data.error === "cloudflare_block") {
           return {
@@ -390,7 +396,8 @@ export class YandexAdapter extends SearchAdapter {
             engine: this.engineName,
             capability: this.capability,
             status: "blocked",
-            searchPageUrl: String(this.engineName) === "saucenao" ? `https://saucenao.com/search.php?url=${encodeURIComponent(payload.publicUrl)}` : ``, candidates: []
+            searchPageUrl: `https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(payload.publicUrl)}`,
+            candidates: []
           };
         } else if (data.error === "cloudflare_block") {
           return {
@@ -445,7 +452,8 @@ export class Ascii2dAdapter extends SearchAdapter {
               title: r.title,
               width: r.width,
               height: r.height,
-              resolutionText: r.resolutionText
+              resolutionText: r.resolutionText,
+              fileSizeBytes: r.fileSizeBytes
             }))
           };
         } else if (data.error === "service_down") {
@@ -461,7 +469,8 @@ export class Ascii2dAdapter extends SearchAdapter {
             engine: this.engineName,
             capability: this.capability,
             status: "blocked",
-            searchPageUrl: String(this.engineName) === "saucenao" ? `https://saucenao.com/search.php?url=${encodeURIComponent(payload.publicUrl)}` : ``, candidates: []
+            searchPageUrl: `https://ascii2d.net/search/url/${encodeURIComponent(payload.publicUrl)}`,
+            candidates: []
           };
         } else if (data.error === "cloudflare_block") {
           return {
@@ -524,13 +533,16 @@ export class FacebookAdapter extends SearchAdapter {
 }
 
 export const ALL_ADAPTERS: SearchAdapter[] = [
-  new GoogleLensAdapter(),
-  new SauceNAOAdapter(),
+  // First: engines returning both resolution and file size
   new TinEyeAdapter(),
+  new Ascii2dAdapter(),
+  // Second: engines returning resolution/similarity without file size
+  new SauceNAOAdapter(),
   new DanbooruAdapter(),
   new IQDBAdapter(),
   new YandexAdapter(),
-  new Ascii2dAdapter(),
+  // Third: manual / unsupported links
+  new GoogleLensAdapter(),
   new TwitterAdapter(),
   new FacebookAdapter()
 ];

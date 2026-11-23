@@ -94,6 +94,19 @@ app.get("/api/proxy-image", async (req, res) => {
   }
 });
 
+function parseFileSizeToBytes(text?: string): number | undefined {
+  if (!text) return undefined;
+  const match = text.match(/([\d,.]+)\s*(Bytes?|Ki?B|Mi?B|Gi?B)\b/i);
+  if (!match) return undefined;
+  const num = parseFloat(match[1].replace(/,/g, ""));
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  const unit = match[2].toUpperCase();
+  if (unit.startsWith("G")) return Math.round(num * 1024 * 1024 * 1024);
+  if (unit.startsWith("M")) return Math.round(num * 1024 * 1024);
+  if (unit.startsWith("K")) return Math.round(num * 1024);
+  return Math.round(num);
+}
+
 // Proxy route for TinEye automatic search matching
 app.post("/api/search-tineye", async (req, res) => {
   try {
@@ -147,6 +160,7 @@ app.post("/api/search-tineye", async (req, res) => {
          height = parseInt(resMatch[2], 10);
          sizeText = resMatch[3] ? resMatch[3].trim() : "";
       }
+      const fileSizeBytes = parseFileSizeToBytes(sizeText) ?? parseFileSizeToBytes(block);
       
       if (candidateUrl && thumbnailUrl) {
          formattedResults.push({
@@ -157,6 +171,7 @@ app.post("/api/search-tineye", async (req, res) => {
            similarity: 90,
            width,
            height,
+           fileSizeBytes,
            resolutionText: sizeText ? `${width}x${height}, ${sizeText}` : `${width}x${height}`
          });
       }
@@ -485,12 +500,13 @@ app.post("/api/search-ascii2d", async (req, res) => {
       const linkM = blockContent.match(/<a[^>]+href="([^"]+)"/);
       
       let width = 0, height = 0, sizeText = "";
-      const resMatch = blockContent.match(/\b(\d+)\s*x\s*(\d+)\b[ \t]+([A-Z]+[ \t]+[\d.]+K?M?B)?/i);
+      const resMatch = blockContent.match(/\b(\d+)\s*[x×]\s*(\d+)\b(?:[\s\S]{0,40}?((?:JPEG|JPG|PNG|GIF|WEBP|BMP)?\s*[\d,.]+\s*(?:Bytes?|Ki?B|Mi?B|Gi?B)))?/i);
       if (resMatch) {
          width = parseInt(resMatch[1], 10);
          height = parseInt(resMatch[2], 10);
-         sizeText = resMatch[3] ? resMatch[3].trim() : "";
+         sizeText = resMatch[3] ? resMatch[3].replace(/\s+/g, " ").trim() : "";
       }
+      const fileSizeBytes = parseFileSizeToBytes(sizeText) ?? parseFileSizeToBytes(blockContent);
 
       if (imgM && linkM) {
         let src = imgM[1];
@@ -504,6 +520,7 @@ app.post("/api/search-ascii2d", async (req, res) => {
           similarity: 80,
           width,
           height,
+          fileSizeBytes,
           resolutionText: sizeText ? `${width}x${height} ${sizeText}` : (width ? `${width}x${height}` : "")
         });
       }

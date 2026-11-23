@@ -25,8 +25,16 @@ import {
   ChevronDown
 } from "lucide-react";
 import { calculateSHA256, computeAverageHash, computeDifferenceHash, computePerceptualHash, loadImage, getHashDistance } from "./imageHasher";
-import { UploadedImage, SearchResult, GlobalConfig } from "./types";
+import { UploadedImage, SearchResult, GlobalConfig, ImageMatchTier } from "./types";
 import { PublicImagePayload, AdapterSearchResult, ALL_ADAPTERS } from "./lib/searchAdapters";
+
+const SAME_RES_LARGER_FILE_RATIO = 1.05;
+
+function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "未知大小";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
 
 export default function App() {
   const [images, setImages] = useState<UploadedImage[]>([]);
@@ -112,13 +120,9 @@ export default function App() {
     let highResCount = 0;
 
     images.forEach(img => {
-      // Check if this image has any search results that are higher-resolution identical images
-      const hasHighRes = img.searchResults.some(res => 
-        res.isSameImage && 
-        res.foundImageUrl && 
-        ((res.width && res.width > img.width) || (res.height && res.height > img.height))
-      );
-      if (hasHighRes) highResCount++;
+      if (img.matchTier === "higher_res" || img.matchTier === "same_res_larger_file") {
+        highResCount++;
+      }
     });
 
     setStats({
@@ -273,7 +277,7 @@ export default function App() {
         tempUrl,
         expireAt,
         status: "searching",
-        currentEngine: "Google",
+        currentEngine: ALL_ADAPTERS[0]?.engineName || "TinEye",
         searchProgress: 10
       });
 
@@ -338,7 +342,8 @@ export default function App() {
               foundImageUrl: ar.thumbnailUrl || "",
               width: ar.width,
               height: ar.height,
-              resolutionText: (ar as any).resolutionText,
+              resolutionText: ar.resolutionText,
+              fileSizeBytes: ar.fileSizeBytes,
               score: ar.similarity ? ar.similarity * 100 : undefined,
               isSameImage: ar.similarity ? ar.similarity > 0.8 : true, // more lenient since we trust the engine's list
               isSimilar: ar.similarity ? ar.similarity > 0.4 : true,
@@ -383,39 +388,90 @@ export default function App() {
         }
       }
 
+      const localPixels = width * height;
+      const localSizeBytes = currentImage.size;
+
       // Sort verified results:
-      // Green (Normal matches), Yellow (Blocked), Gray (Manual), Red (Service Down)
+      // 1. Same image with higher resolution (by pixels desc, then fileSizeBytes desc)
+      // 2. Same image with same resolution & larger file size (by fileSizeBytes desc)
+      // 3. Other normal matches (isSameImage / isSimilar)
+      // 4. Blocked (Yellow), Manual (Gray), Service Down (Red)
       verifiedResults.sort((a, b) => {
-        const getScore = (r: SearchResult) => {
-          if (r.isSameImage || r.isSimilar || (!r.isBlocked && !r.isServiceDown && !r.isManualLink)) return 1;
-          if (r.isBlocked) return 2; // Yellow
-          if (r.isManualLink) return 3; // Gray
-          if (r.isServiceDown) return 4; // Red
-          return 5;
-        };
-        return getScore(a) - getScore(b);
-      });
-
-      // Check for same resolution original images
-      // Find highest resolution and lock it as selectedMatchUrl
-      let maxPixels = width * height;
-      let selectedUrl: string | undefined = undefined;
-
-      verifiedResults.forEach(res => {
-        if (res.isSameImage && res.foundImageUrl) {
-          const resW = res.width || 0;
-          const resH = res.height || 0;
-          const totalPix = resW * resH;
-          if (totalPix > maxPixels || (totalPix === maxPixels && !selectedUrl)) {
-            maxPixels = totalPix;
-            selectedUrl = res.url || res.foundImageUrl; // prefer source page url for direct context
+        const getBucket = (r: SearchResult) => {
+          if (r.isBlocked) return 5;
+          if (r.isManualLink) return 6;
+          if (r.isServiceDown) return 7;
+          const rPix = (r.width || 0) * (r.height || 0);
+          if (r.isSameImage && r.foundImageUrl && rPix > localPixels) return 1;
+          if (
+            r.isSameImage &&
+            r.foundImageUrl &&
+            r.width === width &&
+            r.height === height &&
+            r.fileSizeBytes &&
+            r.fileSizeBytes > localSizeBytes * SAME_RES_LARGER_FILE_RATIO
+          ) {
+            return 2;
           }
-        }
+          if (r.isSameImage) return 3;
+          return 4;
+        };
+        const bucketDiff = getBucket(a) - getBucket(b);
+        if (bucketDiff !== 0) return bucketDiff;
+
+        const pixDiff = (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0);
+        if (pixDiff !== 0) return pixDiff;
+
+        return (b.fileSizeBytes || 0) - (a.fileSizeBytes || 0);
       });
+
+      // Three-tier classification:
+      // 1. higher_res: searched pixel area > local pixel area (tie-break by largest fileSizeBytes)
+      // 2. same_res_larger_file: searched dimensions === local dimensions && searched fileSizeBytes > local * 1.05
+      // 3. already_highest: neither found -> excluded from batch open & sorted to bottom
+      const sameImageCandidates = verifiedResults.filter(
+        res => res.isSameImage && res.foundImageUrl && !res.isManualLink && (res.width || 0) > 0 && (res.height || 0) > 0
+      );
+
+      const higherResCandidates = sameImageCandidates.filter(
+        res => (res.width || 0) * (res.height || 0) > localPixels
+      );
+
+      const sameResLargerFileCandidates = sameImageCandidates.filter(
+        res =>
+          res.width === width &&
+          res.height === height &&
+          typeof res.fileSizeBytes === "number" &&
+          res.fileSizeBytes > localSizeBytes * SAME_RES_LARGER_FILE_RATIO
+      );
+
+      let matchTier: ImageMatchTier = "already_highest";
+      let bestCandidate: SearchResult | undefined = undefined;
+
+      if (higherResCandidates.length > 0) {
+        matchTier = "higher_res";
+        bestCandidate = [...higherResCandidates].sort((a, b) => {
+          const pixDiff = (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0);
+          if (pixDiff !== 0) return pixDiff;
+          return (b.fileSizeBytes || 0) - (a.fileSizeBytes || 0);
+        })[0];
+      } else if (sameResLargerFileCandidates.length > 0) {
+        matchTier = "same_res_larger_file";
+        bestCandidate = [...sameResLargerFileCandidates].sort(
+          (a, b) => (b.fileSizeBytes || 0) - (a.fileSizeBytes || 0)
+        )[0];
+      }
+
+      const selectedUrl = bestCandidate ? (bestCandidate.url || bestCandidate.foundImageUrl) : undefined;
 
       updateImageState(currentImage.id, {
         searchResults: verifiedResults,
         selectedMatchUrl: selectedUrl,
+        matchTier,
+        selectedMatchSizeBytes: bestCandidate?.fileSizeBytes,
+        selectedMatchWidth: bestCandidate?.width,
+        selectedMatchHeight: bestCandidate?.height,
+        selectedMatchEngine: bestCandidate?.engine,
         status: "completed",
         currentEngine: undefined,
         searchProgress: undefined
@@ -511,7 +567,18 @@ export default function App() {
         // Re-run all that fit the size limit
         setImages(prev => prev.map(img => {
           if ((img.size / (1024 * 1024)) <= config.maxSizeMB) {
-            return { ...img, status: "pending", searchResults: [], selectedMatchUrl: undefined };
+            return {
+              ...img,
+              status: "pending",
+              searchResults: [],
+              selectedMatchUrl: undefined,
+              matchTier: undefined,
+              selectedMatchSizeBytes: undefined,
+              selectedMatchWidth: undefined,
+              selectedMatchHeight: undefined,
+              selectedMatchEngine: undefined,
+              openedHighRes: false
+            };
           }
           return img;
         }));
@@ -533,7 +600,17 @@ export default function App() {
   const handleReprocess = (id: string) => {
     const idx = images.findIndex(img => img.id === id);
     if (idx === -1) return;
-    updateImageState(id, { status: "pending", searchResults: [], selectedMatchUrl: undefined });
+    updateImageState(id, {
+      status: "pending",
+      searchResults: [],
+      selectedMatchUrl: undefined,
+      matchTier: undefined,
+      selectedMatchSizeBytes: undefined,
+      selectedMatchWidth: undefined,
+      selectedMatchHeight: undefined,
+      selectedMatchEngine: undefined,
+      openedHighRes: false
+    });
     
     if (!isProcessing) {
       setCurrentProcessingId(id);
@@ -569,14 +646,29 @@ export default function App() {
     return 2; // Bottom row
   };
 
+  // Completed tier priority: higher_res -> same_res_larger_file -> already_highest (bottom)
+  const getMatchTierPriority = (tier?: ImageMatchTier) => {
+    if (tier === "higher_res") return 0;
+    if (tier === "same_res_larger_file") return 1;
+    return 2; // already_highest or undefined
+  };
+
   const sortedAndFilteredImages = [...images]
     .filter(img => (img.size / (1024 * 1024)) <= config.maxSizeMB)
     .sort((a, b) => {
-      // 1. Prioritize active searching / completed status groupings
+      // 1. Prioritize active searching / pending / completed status groupings
       const prioA = getStatusPriority(a.status);
       const prioB = getStatusPriority(b.status);
       if (prioA !== prioB) {
         return prioA - prioB;
+      }
+
+      // 2. For completed items, always place higher_res -> same_res_larger_file -> already_highest (at bottom)
+      if (a.status === "completed" && b.status === "completed") {
+        const tierDiff = getMatchTierPriority(a.matchTier) - getMatchTierPriority(b.matchTier);
+        if (tierDiff !== 0) {
+          return tierDiff;
+        }
       }
 
       // 2. Custom sorting tie-breaker
@@ -674,11 +766,17 @@ export default function App() {
     }
   };
 
-  // Trigger opens for found "Same image" sources in batch
+  // Trigger opens ONLY for higher_res or same_res_larger_file (never already_highest)
+  const isBatchUpgradeCandidate = (img: UploadedImage) =>
+    img.status === "completed" &&
+    (img.matchTier === "higher_res" || img.matchTier === "same_res_larger_file") &&
+    Boolean(img.selectedMatchUrl) &&
+    !img.openedHighRes;
+
   const handleBatchOpenHighRes = async () => {
-    const itemsToOpen = sortedAndFilteredImages.filter(img => img.selectedMatchUrl && img.status === "completed" && !img.openedHighRes);
+    const itemsToOpen = sortedAndFilteredImages.filter(isBatchUpgradeCandidate);
     if (itemsToOpen.length === 0) {
-      alert("目前沒有在隊列中等待開啟的最高解析度原圖。");
+      alert("目前沒有符合「更高解析度」或「同尺寸更大檔案」的圖片等待開啟。");
       return;
     }
 
@@ -1094,31 +1192,38 @@ export default function App() {
             </div>
           )}
 
-          {/* FLOATING ACTION BOTTOM DASHBAR (IF BATCH CONtains SAME HIGHRES) */}
-          {sortedAndFilteredImages.some(img => img.selectedMatchUrl && img.status === "completed" && !img.openedHighRes) && (
-            <div className="mt-4 mb-2 p-4 bg-[#111726] rounded-xl border border-white/10 flex flex-col md:flex-row justify-between items-center gap-4 relative overflow-hidden shadow-2xl animate-in fade-in slide-in-from-bottom-4 duration-300">
-              <div className="absolute top-0 bottom-0 left-0 w-2 bg-gradient-to-b from-indigo-500 to-emerald-500"></div>
-              
-              <div className="pl-2">
-                <div className="text-xs text-slate-300 font-semibold flex items-center gap-1">
-                  <span>批次原圖開啟控制台</span>
-                  <span className="px-1.5 py-0.2 bg-emerald-400 text-black text-[9px] font-bold rounded">Ready</span>
+          {/* FLOATING ACTION BOTTOM DASHBAR (ONLY FOR HIGHER_RES OR SAME_RES_LARGER_FILE) */}
+          {(() => {
+            const upgradeTargets = sortedAndFilteredImages.filter(isBatchUpgradeCandidate);
+            if (upgradeTargets.length === 0) return null;
+            const higherResCount = upgradeTargets.filter(img => img.matchTier === "higher_res").length;
+            const sameResLargerCount = upgradeTargets.filter(img => img.matchTier === "same_res_larger_file").length;
+            return (
+              <div className="mt-4 mb-2 p-4 bg-[#111726] rounded-xl border border-white/10 flex flex-col md:flex-row justify-between items-center gap-4 relative overflow-hidden shadow-2xl animate-in fade-in slide-in-from-bottom-4 duration-300">
+                <div className="absolute top-0 bottom-0 left-0 w-2 bg-gradient-to-b from-indigo-500 to-emerald-500"></div>
+                
+                <div className="pl-2">
+                  <div className="text-xs text-slate-300 font-semibold flex items-center gap-1">
+                    <span>批次原圖開啟控制台</span>
+                    <span className="px-1.5 py-0.2 bg-emerald-400 text-black text-[9px] font-bold rounded">Ready</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1 max-w-[500px]">
+                    共有 <strong>{upgradeTargets.length} 張</strong> 可升級原圖等待開啟
+                    （更高解析度 <strong className="text-emerald-400">{higherResCount}</strong> 張、同尺寸更大檔案 <strong className="text-sky-400">{sameResLargerCount}</strong> 張；已自動略過「已是最高解析度」項目，每次開啟上限：{config.batchOpenLimit || 10}）。
+                  </p>
                 </div>
-                <p className="text-[11px] text-slate-400 mt-1 max-w-[500px]">
-                  目前已完成批次運算，還有 <strong>{sortedAndFilteredImages.filter(img => img.selectedMatchUrl && img.status === "completed" && !img.openedHighRes).length} 張</strong> 發現大圖等待開啟。點擊按鈕可批次開啟最清晰原圖網頁（每次開啟設定的數量上限：{config.batchOpenLimit || 10}）。
-                </p>
-              </div>
 
-              <button
-                id="btn-batch-download"
-                onClick={handleBatchOpenHighRes}
-                className="px-6 py-2.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white text-xs font-black transition-all flex items-center gap-2 shadow-lg shadow-emerald-950/20 active:scale-95 cursor-pointer max-w-full relative overflow-hidden group shrink-0"
-              >
-                <Download className="w-4 h-4 text-white group-hover:scale-110 transition-all" />
-                <span>一鍵批次開啟最清晰原圖網頁</span>
-              </button>
-            </div>
-          )}
+                <button
+                  id="btn-batch-download"
+                  onClick={handleBatchOpenHighRes}
+                  className="px-6 py-2.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white text-xs font-black transition-all flex items-center gap-2 shadow-lg shadow-emerald-950/20 active:scale-95 cursor-pointer max-w-full relative overflow-hidden group shrink-0"
+                >
+                  <Download className="w-4 h-4 text-white group-hover:scale-110 transition-all" />
+                  <span>一鍵批次開啟最清晰原圖網頁</span>
+                </button>
+              </div>
+            );
+          })()}
 
           {/* UPLOADED QUEUE LIST WRAPPER */}
           <div className="flex-1 min-h-[350px] relative flex flex-col bg-[#0d121f] rounded-xl border border-white/5 overflow-hidden">
@@ -1225,7 +1330,22 @@ export default function App() {
                                 ({img.width > 0 && img.height > 0 ? `${img.width}x${img.height}` : "解析度讀取中"})
                               </span>
                             </p>
-                            <div className="flex items-center gap-1.5 mt-1">
+                            <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                              {img.status === "completed" && img.matchTier === "higher_res" && (
+                                <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
+                                  👑 發現更高解析度
+                                </span>
+                              )}
+                              {img.status === "completed" && img.matchTier === "same_res_larger_file" && (
+                                <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-400 border border-sky-500/25">
+                                  📦 同尺寸更大檔案 ({formatFileSize(img.selectedMatchSizeBytes)})
+                                </span>
+                              )}
+                              {img.status === "completed" && img.matchTier === "already_highest" && (
+                                <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-700/50 text-slate-400 border border-white/10">
+                                  ✓ 已是最高解析度
+                                </span>
+                              )}
                               {img.searchResults.length > 0 && (
                                 <span className="text-[9px] font-medium px-1 rounded bg-indigo-950 text-indigo-400">
                                   {img.searchResults.filter(r => r.isSameImage).length} 個相同原圖
@@ -1455,9 +1575,19 @@ export default function App() {
                     <h3 className="text-sm font-bold text-slate-100 tracking-wide uppercase">
                       跨引擎深度比對 & 原圖抓取
                     </h3>
-                    {selectedImage.selectedMatchUrl && (
+                    {selectedImage.status === "completed" && selectedImage.matchTier === "higher_res" && selectedImage.selectedMatchUrl && (
                       <div className="flex items-center gap-1.5 text-xs text-emerald-400 font-extrabold bg-emerald-500/10 px-2.5 py-1 rounded-md border border-emerald-500/20 ml-3 shadow-sm tracking-wide">
                         <span className="text-[14px]">👑</span> <span>發現最高解析度原圖</span>
+                      </div>
+                    )}
+                    {selectedImage.status === "completed" && selectedImage.matchTier === "same_res_larger_file" && selectedImage.selectedMatchUrl && (
+                      <div className="flex items-center gap-1.5 text-xs text-sky-400 font-extrabold bg-sky-500/10 px-2.5 py-1 rounded-md border border-sky-500/20 ml-3 shadow-sm tracking-wide">
+                        <span className="text-[14px]">📦</span> <span>同尺寸但檔案較大</span>
+                      </div>
+                    )}
+                    {selectedImage.status === "completed" && selectedImage.matchTier === "already_highest" && (
+                      <div className="flex items-center gap-1.5 text-xs text-slate-300 font-bold bg-slate-700/40 px-2.5 py-1 rounded-md border border-white/10 ml-3 shadow-sm tracking-wide">
+                        <span>✓</span> <span>此圖已是最高解析度</span>
                       </div>
                     )}
                   </div>
@@ -1486,7 +1616,7 @@ export default function App() {
                       </div>
                       <p className="text-xs text-slate-300 font-medium animate-pulse">正在透過多引擎逆向檢星，鎖定最高畫質代碼...</p>
                       <p className="text-[10px] text-slate-500 mt-2 leading-relaxed">
-                        目前搜尋順序：Google ⮕ SauceNAO ⮕ TinEye ⮕ danbooru ⮕ iqdb ⮕ Yandex ⮕ ascii2d ⮕ twitter ⮕ facebook
+                        目前搜尋順序：TinEye ⮕ Ascii2d ⮕ SauceNAO ⮕ Danbooru ⮕ iqdb ⮕ Yandex ⮕ Google ⮕ Twitter ⮕ Facebook
                       </p>
                     </div>
                   ) : selectedImage.searchResults.length === 0 ? (
@@ -1501,16 +1631,19 @@ export default function App() {
                   ) : (
                     <div className="flex flex-col gap-3">
                       
-                      {/* HIGH-RES HIGHLIGHT BANNER */}
-                      {selectedImage.selectedMatchUrl && (
+                      {/* HIGHER RESOLUTION HIGHLIGHT BANNER */}
+                      {selectedImage.matchTier === "higher_res" && selectedImage.selectedMatchUrl && (
                         <div className="p-4 py-3.5 rounded-xl bg-gradient-to-r from-emerald-950/40 to-indigo-950/30 border border-emerald-500/30 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 shadow-inner">
                           <div>
                             <div className="text-sm font-black text-emerald-300 flex items-center gap-2 mb-1">
-                              <span>發現大圖！</span>
-                              <span className="text-[11px] bg-emerald-400 text-black font-extrabold px-2 py-0.5 rounded shadow-sm tracking-wide uppercase">Same content</span>
+                              <span>發現更高解析度原圖！</span>
+                              <span className="text-[11px] bg-emerald-400 text-black font-extrabold px-2 py-0.5 rounded shadow-sm tracking-wide uppercase">Higher Res</span>
                             </div>
                             <p className="text-xs text-slate-300 mt-0.5 leading-relaxed max-w-xl">
-                              演算法已自動過濾「Similar(同色調/同構圖)」，成功比對並在互聯網鎖定了<strong className="text-slate-100 font-extrabold px-1">與原畫百分之百相同</strong>、但解析度更高的原圖：
+                              本地尺寸 <strong className="text-slate-100">{selectedImage.width}×{selectedImage.height}</strong>，在 <strong className="text-emerald-300 uppercase">{selectedImage.selectedMatchEngine}</strong> 找到更高解析度原圖
+                              {selectedImage.selectedMatchWidth && selectedImage.selectedMatchHeight ? (
+                                <> (<strong className="text-emerald-300">{selectedImage.selectedMatchWidth}×{selectedImage.selectedMatchHeight}</strong>{selectedImage.selectedMatchSizeBytes ? `, ${formatFileSize(selectedImage.selectedMatchSizeBytes)}` : ""})</>
+                              ) : null}。
                             </p>
                           </div>
                           
@@ -1527,10 +1660,57 @@ export default function App() {
                         </div>
                       )}
 
+                      {/* SAME RESOLUTION LARGER FILE HIGHLIGHT BANNER */}
+                      {selectedImage.matchTier === "same_res_larger_file" && selectedImage.selectedMatchUrl && (
+                        <div className="p-4 py-3.5 rounded-xl bg-gradient-to-r from-sky-950/40 to-indigo-950/30 border border-sky-500/30 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 shadow-inner">
+                          <div>
+                            <div className="text-sm font-black text-sky-300 flex items-center gap-2 mb-1">
+                              <span>發現同尺寸但檔案較大原圖！</span>
+                              <span className="text-[11px] bg-sky-400 text-black font-extrabold px-2 py-0.5 rounded shadow-sm tracking-wide uppercase">Larger File</span>
+                            </div>
+                            <p className="text-xs text-slate-300 mt-0.5 leading-relaxed max-w-xl">
+                              雖然解析度同為 <strong className="text-slate-100">{selectedImage.width}×{selectedImage.height}</strong>，但本地為 <strong className="text-slate-200">{formatFileSize(selectedImage.size)}</strong>，在 <strong className="text-sky-300 uppercase">{selectedImage.selectedMatchEngine}</strong> 找到較大檔案 <strong className="text-sky-300">{formatFileSize(selectedImage.selectedMatchSizeBytes)}</strong>（壓縮失真可能更少）。
+                            </p>
+                          </div>
+                          
+                          <a
+                            href={selectedImage.selectedMatchUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={() => updateImageState(selectedImage.id, { openedHighRes: true })}
+                            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-sm font-extrabold transition-all shadow-md shadow-sky-900/20 shrink-0 cursor-pointer active:scale-95"
+                          >
+                            <Download className="w-4 h-4" />
+                            <span>前往原圖 / 下載</span>
+                          </a>
+                        </div>
+                      )}
+
+                      {/* ALREADY HIGHEST RESOLUTION INFO BANNER */}
+                      {selectedImage.status === "completed" && selectedImage.matchTier === "already_highest" && (
+                        <div className="p-3.5 rounded-xl bg-slate-900/70 border border-white/10 flex items-center justify-between gap-4">
+                          <div>
+                            <div className="text-xs font-bold text-slate-200 flex items-center gap-2">
+                              <CheckCircle className="w-4 h-4 text-teal-400" />
+                              <span>此圖已是最高解析度</span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                              目前搜尋結果中沒有解析度高於 <strong className="text-slate-300">{selectedImage.width}×{selectedImage.height}</strong> 的原圖，也無同尺寸但檔案明顯大於 <strong className="text-slate-300">{formatFileSize(selectedImage.size)}</strong> 的版本，已自動排到佇列最下方並從批次開啟清單中排除。
+                            </p>
+                          </div>
+                        </div>
+                      )}
+
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-1">
                         {selectedImage.searchResults.map((res, i) => {
-                          const isLarger = !res.isManualLink && res.isSameImage && res.foundImageUrl && 
-                            ((res.width && res.width > selectedImage.width) || (res.height && res.height > selectedImage.height));
+                          const localPixels = selectedImage.width * selectedImage.height;
+                          const resPixels = (res.width || 0) * (res.height || 0);
+                          const isLargerRes = !res.isManualLink && res.isSameImage && Boolean(res.foundImageUrl) && resPixels > localPixels;
+                          const isLargerFileSameRes = !isLargerRes && !res.isManualLink && res.isSameImage && Boolean(res.foundImageUrl) &&
+                            res.width === selectedImage.width &&
+                            res.height === selectedImage.height &&
+                            typeof res.fileSizeBytes === "number" &&
+                            res.fileSizeBytes > selectedImage.size * SAME_RES_LARGER_FILE_RATIO;
                           
                           return (
                             <div
@@ -1543,8 +1723,10 @@ export default function App() {
                                   : res.isManualLink 
                                   ? "border-slate-700/40 bg-slate-800/10 opacity-75"
                                   : res.isSameImage 
-                                  ? isLarger 
+                                  ? isLargerRes 
                                     ? "border-emerald-500/40 bg-emerald-950/10 shadow-md shadow-emerald-950/10"
+                                    : isLargerFileSameRes
+                                    ? "border-sky-500/40 bg-sky-950/15 shadow-md shadow-sky-950/10"
                                     : "border-indigo-500/30 bg-indigo-950/5"
                                   : "border-white/5 opacity-80"
                               }`}
@@ -1594,10 +1776,11 @@ export default function App() {
                                 <div className="text-[11px] text-slate-400 mt-1 flex flex-col gap-0.5 font-sans">
                                   {res.resolutionText && (
                                     <span className="block">
-                                      解析度: <strong className={isLarger ? "text-emerald-400 font-bold" : "text-slate-300"}>
+                                      解析度: <strong className={isLargerRes ? "text-emerald-400 font-bold" : isLargerFileSameRes ? "text-sky-400 font-bold" : "text-slate-300"}>
                                         {res.resolutionText}
                                       </strong>
-                                      {isLarger && " (超過原圖解析度 ✓)"}
+                                      {isLargerRes && " (超過原圖解析度 ✓)"}
+                                      {isLargerFileSameRes && " (同尺寸但檔案較大 ✓)"}
                                     </span>
                                   )}
                                   {!res.isManualLink && res.platform && (
