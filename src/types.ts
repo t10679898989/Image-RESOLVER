@@ -10,7 +10,7 @@ export interface SearchResult {
   score?: number; // matching metric or similarity score
   isSameImage: boolean; // Same content, potentially higher resolution
   isSimilar: boolean;  // Similar but different (color, composition, etc.)
-  platform?: string; // Twitter, Pixiv, Facebook, etc.
+  platform?: string; // Pixiv, Danbooru, Konachan, etc.
   isManualLink?: boolean;
   adapterMode?: string;
   isServiceDown?: boolean;
@@ -48,9 +48,7 @@ export interface UploadedImage {
 }
 
 export interface GlobalConfig {
-  expireMinutes: number; // 10 to 30 mins
+  expireMinutes: number; // 10 to 120 mins
   autoLoopIntervalMs: number;
-  autoProcess: boolean;
-  maxSizeMB: number; // 3 to 50 MB
   batchOpenLimit: number;
 }

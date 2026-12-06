@@ -183,6 +183,192 @@ app.post("/api/search-tineye", async (req, res) => {
   }
 });
 
+function formatBytesServer(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+async function searchMoebooruSimilar(options: {
+  apiBaseUrl: string;
+  publicBaseUrl: string;
+  siteLabel: string;
+  tempUrl: string;
+}) {
+  const { apiBaseUrl, publicBaseUrl, siteLabel, tempUrl } = options;
+  const targetUrl = `${apiBaseUrl}/post/similar.json?url=${encodeURIComponent(tempUrl)}`;
+  const result = await fetch(targetUrl, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      "Accept": "application/json,text/html,*/*"
+    },
+    signal: AbortSignal.timeout(15000)
+  });
+
+  const text = await result.text();
+  if (result.status === 403 || text.includes("Just a moment...") || text.includes("Cloudflare")) {
+    return { success: false, error: "cloudflare_block", results: [] };
+  }
+  if (result.status === 429 || text.toLowerCase().includes("rate limit")) {
+    return { success: false, error: "rate_limit", results: [] };
+  }
+  if (!result.ok) {
+    throw new Error(`${siteLabel} returned status code ${result.status}`);
+  }
+
+  let data: any;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`${siteLabel} returned non-JSON response`);
+  }
+
+  const posts = Array.isArray(data?.posts) ? data.posts : [];
+  const formattedResults = posts.map((post: any) => {
+    const width = Number(post.width) || 0;
+    const height = Number(post.height) || 0;
+    const fileSizeBytes = typeof post.file_size === "number" && post.file_size > 0 ? post.file_size : undefined;
+    const similarity = typeof post.similarity === "number" ? Math.round(post.similarity * 10) / 10 : 85;
+    let thumbnailUrl = post.preview_url || post.sample_url || "";
+    if (thumbnailUrl.startsWith("//")) thumbnailUrl = "https:" + thumbnailUrl;
+    const candidateUrl = `${publicBaseUrl}/post/show/${post.id}`;
+    const ext = post.file_ext ? ` (${String(post.file_ext).toUpperCase()})` : "";
+    const sizeLabel = fileSizeBytes ? `, ${formatBytesServer(fileSizeBytes)}${ext}` : "";
+
+    return {
+      candidateUrl,
+      sourcePageUrl: candidateUrl,
+      thumbnailUrl,
+      title: `${siteLabel} #${post.id}`,
+      similarity,
+      width,
+      height,
+      fileSizeBytes,
+      resolutionText: width && height ? `${width}x${height}${sizeLabel}` : ""
+    };
+  });
+
+  return { success: true, results: formattedResults };
+}
+
+// Proxy route for Konachan automatic search matching (returns size + dimensions + similarity)
+app.post("/api/search-konachan", async (req, res) => {
+  try {
+    const { tempUrl } = req.body;
+    if (!tempUrl) {
+      return res.status(400).json({ error: "Missing tempUrl param" });
+    }
+    const payload = await searchMoebooruSimilar({
+      apiBaseUrl: "https://konachan.net",
+      publicBaseUrl: "https://konachan.com",
+      siteLabel: "Konachan",
+      tempUrl
+    });
+    res.json(payload);
+  } catch (error: any) {
+    res.json({ success: false, results: [], error: error.message });
+  }
+});
+
+// Proxy route for yande.re automatic search matching (returns size + dimensions + similarity)
+app.post("/api/search-yandere", async (req, res) => {
+  try {
+    const { tempUrl } = req.body;
+    if (!tempUrl) {
+      return res.status(400).json({ error: "Missing tempUrl param" });
+    }
+    const payload = await searchMoebooruSimilar({
+      apiBaseUrl: "https://yande.re",
+      publicBaseUrl: "https://yande.re",
+      siteLabel: "yande.re",
+      tempUrl
+    });
+    res.json(payload);
+  } catch (error: any) {
+    res.json({ success: false, results: [], error: error.message });
+  }
+});
+
+async function searchSauceNaoByDb(tempUrl: string, db: number, defaultTitle: string, pixivOnly = false) {
+  const targetUrl = `https://saucenao.com/search.php?db=${db}&url=${encodeURIComponent(tempUrl)}`;
+  const result = await fetch(targetUrl, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+  });
+
+  const html = await result.text();
+  if (result.status === 403 || html.includes("Just a moment...") || html.includes("Cloudflare")) {
+    return { success: false, error: "cloudflare_block", results: [] };
+  }
+  if (result.status === 429 || html.includes("rate limit") || html.includes("3 searches every 30 seconds")) {
+    return { success: false, error: "rate_limit", results: [] };
+  }
+  if (!result.ok) {
+    throw new Error(`SauceNAO returned status code ${result.status}`);
+  }
+
+  const formattedResults: any[] = [];
+  const resultRegex = /<div class="result.*?">([\s\S]*?)<\/div>\s*<!-- end result -->/g;
+  let match;
+  while ((match = resultRegex.exec(html)) !== null) {
+    const block = match[1];
+
+    let similarity = 0;
+    const simMatch = block.match(/<div class="resultsimilarityinfo">([\d.]+)%<\/div>/);
+    if (simMatch) {
+      similarity = parseFloat(simMatch[1]);
+    }
+
+    let title = defaultTitle;
+    const titleMatch = block.match(/<div class="resulttitle">([^<]+)<\/div>/);
+    if (titleMatch) {
+      title = titleMatch[1].trim();
+    }
+
+    let thumbnailUrl = "";
+    const imgMatch = block.match(/<img[^>]+src="([^"]+)"/);
+    if (imgMatch) {
+      thumbnailUrl = imgMatch[1];
+      if (thumbnailUrl.startsWith("/")) {
+        thumbnailUrl = "https://saucenao.com" + thumbnailUrl;
+      }
+    }
+
+    let candidateUrl = "";
+    const linkMatch = block.match(/<div class="resultcontent">[\s\S]*?<a href="([^"]+)"/);
+    if (linkMatch) {
+      candidateUrl = linkMatch[1];
+    } else {
+      candidateUrl = `https://saucenao.com/search.php?db=${db}&url=${encodeURIComponent(tempUrl)}`;
+    }
+
+    if (pixivOnly && !candidateUrl.includes("pixiv.net") && !block.toLowerCase().includes("pixiv")) {
+      continue;
+    }
+
+    let width = 0, height = 0;
+    const resMatch = block.match(/(\d+)\s*[xX×]\s*(\d+)/);
+    if (resMatch) {
+      width = parseInt(resMatch[1], 10);
+      height = parseInt(resMatch[2], 10);
+    }
+
+    formattedResults.push({
+      candidateUrl,
+      sourcePageUrl: candidateUrl,
+      thumbnailUrl,
+      title,
+      similarity,
+      width,
+      height,
+      resolutionText: width && height ? `${width}x${height}` : ""
+    });
+  }
+
+  return { success: true, results: formattedResults };
+}
+
 // Proxy route for SauceNAO automatic search matching
 app.post("/api/search-saucenao", async (req, res) => {
   try {
@@ -190,88 +376,183 @@ app.post("/api/search-saucenao", async (req, res) => {
     if (!tempUrl) {
       return res.status(400).json({ error: "Missing tempUrl param" });
     }
-    // Remove output_type=2 to get HTML
-    const targetUrl = `https://saucenao.com/search.php?db=999&url=${encodeURIComponent(tempUrl)}`;
-    const result = await fetch(targetUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-      }
-    });
-    
-    const html = await result.text();
-    if (result.status === 403 || html.includes("Just a moment...") || html.includes("Cloudflare")) {
-       return res.json({ success: false, error: "cloudflare_block" });
-    }
-    if (result.status === 429 || html.includes("rate limit") || html.includes("3 searches every 30 seconds")) {
-       return res.json({ success: false, error: "rate_limit" });
-    }
-    if (!result.ok) {
-      throw new Error(`SauceNAO returned status code ${result.status}`);
-    }
-
-    const formattedResults: any[] = [];
-    
-    // Parse HTML to extract results
-    // SauceNAO results are typically in <div class="result">...</div>
-    const resultRegex = /<div class="result.*?">([\s\S]*?)<\/div>\s*<!-- end result -->/g;
-    let match;
-    while ((match = resultRegex.exec(html)) !== null) {
-      const block = match[1];
-      
-      let similarity = 0;
-      const simMatch = block.match(/<div class="resultsimilarityinfo">([\d.]+)%<\/div>/);
-      if (simMatch) {
-         similarity = parseFloat(simMatch[1]);
-      }
-      
-      let title = "SauceNAO Match";
-      const titleMatch = block.match(/<div class="resulttitle">([^<]+)<\/div>/);
-      if (titleMatch) {
-         title = titleMatch[1].trim();
-      }
-      
-      let thumbnailUrl = "";
-      const imgMatch = block.match(/<img[^>]+src="([^"]+)"/);
-      if (imgMatch) {
-         thumbnailUrl = imgMatch[1];
-         if (thumbnailUrl.startsWith("/")) {
-             thumbnailUrl = "https://saucenao.com" + thumbnailUrl;
-         }
-      }
-      
-      let candidateUrl = "";
-      // The actual source link is often in <div class="resultcontent">... <a href="...">
-      const linkMatch = block.match(/<div class="resultcontent">[\s\S]*?<a href="([^"]+)"/);
-      if (linkMatch) {
-         candidateUrl = linkMatch[1];
-      } else {
-         candidateUrl = `https://saucenao.com/search.php?url=${encodeURIComponent(tempUrl)}`;
-      }
-
-      let width = 0, height = 0;
-      const resMatch = block.match(/(\d+)\s*[xX×]\s*(\d+)/);
-      if (resMatch) {
-         width = parseInt(resMatch[1], 10);
-         height = parseInt(resMatch[2], 10);
-      }
-      
-      formattedResults.push({
-        candidateUrl,
-        sourcePageUrl: candidateUrl,
-        thumbnailUrl,
-        title,
-        similarity,
-        width,
-        height,
-        resolutionText: width && height ? `${width}x${height}` : ""
-      });
-    }
-
-    res.json({ success: true, results: formattedResults });
+    res.json(await searchSauceNaoByDb(tempUrl, 999, "SauceNAO Match", false));
   } catch (error: any) {
     res.json({ success: false, results: [], error: error.message });
   }
 });
+
+// Proxy route for Pixiv automatic search matching via SauceNAO Pixiv DB (db=5)
+app.post("/api/search-pixiv", async (req, res) => {
+  try {
+    const { tempUrl } = req.body;
+    if (!tempUrl) {
+      return res.status(400).json({ error: "Missing tempUrl param" });
+    }
+    res.json(await searchSauceNaoByDb(tempUrl, 5, "Pixiv Artwork Match", true));
+  } catch (error: any) {
+    res.json({ success: false, results: [], error: error.message });
+  }
+});
+
+interface IqdbParsedItem {
+  candidateUrl: string;
+  sourcePageUrl: string;
+  thumbnailUrl: string;
+  title: string;
+  similarity: number;
+  width: number;
+  height: number;
+  resolutionText: string;
+  service: string;
+}
+
+interface IqdbCacheEntry {
+  expiresAt: number;
+  payload: { success: boolean; error?: string; results: IqdbParsedItem[] };
+}
+
+const iqdbCache = new Map<string, IqdbCacheEntry>();
+const iqdbInFlight = new Map<string, Promise<{ success: boolean; error?: string; results: IqdbParsedItem[] }>>();
+
+function detectIqdbService(url: string): string {
+  const lower = url.toLowerCase();
+  if (lower.includes("gelbooru.com")) return "gelbooru";
+  if (lower.includes("sankakucomplex.com")) return "sankaku";
+  if (lower.includes("e-shuushuu.net")) return "e-shuushuu";
+  if (lower.includes("zerochan.net")) return "zerochan";
+  if (lower.includes("anime-pictures.net")) return "anime-pictures";
+  if (lower.includes("danbooru.donmai.us")) return "danbooru";
+  if (lower.includes("konachan.com") || lower.includes("konachan.net")) return "konachan";
+  if (lower.includes("yande.re")) return "yandere";
+  return "iqdb";
+}
+
+function getIqdbTitleForService(service: string): string {
+  switch (service) {
+    case "gelbooru": return "Gelbooru Source File";
+    case "sankaku": return "Sankaku Channel Match";
+    case "e-shuushuu": return "e-shuushuu Match";
+    case "zerochan": return "Zerochan Match";
+    case "anime-pictures": return "Anime-Pictures Match";
+    case "danbooru": return "Danbooru Source File";
+    case "konachan": return "Konachan Match";
+    case "yandere": return "yande.re Match";
+    default: return "Anime Fanart Match";
+  }
+}
+
+async function fetchIqdbShared(tempUrl: string): Promise<{ success: boolean; error?: string; results: IqdbParsedItem[] }> {
+  const now = Date.now();
+  const cached = iqdbCache.get(tempUrl);
+  if (cached && cached.expiresAt > now) {
+    return cached.payload;
+  }
+
+  const existingPromise = iqdbInFlight.get(tempUrl);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const runPromise = (async () => {
+    try {
+      const formData = new FormData();
+      formData.append("url", tempUrl);
+      for (const sid of ["1", "2", "3", "4", "5", "6", "11", "13"]) {
+        formData.append("service[]", sid);
+      }
+
+      const result = await fetch("https://iqdb.org/", {
+        method: "POST",
+        body: formData,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        },
+        signal: AbortSignal.timeout(25000)
+      });
+
+      const html = await result.text();
+      if (result.status === 403 || html.includes("Just a moment...") || html.includes("Cloudflare")) {
+        return { success: false, error: "cloudflare_block", results: [] };
+      }
+      if (result.status === 429 || html.includes("rate limit") || html.includes("Your query has been queued")) {
+        return { success: false, error: "rate_limit", results: [] };
+      }
+      if (!result.ok) {
+        throw new Error(`IQDB returned status code ${result.status}`);
+      }
+
+      const formattedResults: IqdbParsedItem[] = [];
+      const tableRegex = /<table>[\s\S]*?<td class='image'>\s*<a href=['"]([^'"]+)['"]><img[^>]*src=['"]([^'"]+)['"][^>]*><\/a>([\s\S]*?)<\/table>/g;
+      let match;
+      while ((match = tableRegex.exec(html)) !== null) {
+        let href = match[1];
+        let src = match[2];
+        const rowContent = match[3];
+
+        if (href.startsWith("//")) href = "https:" + href;
+        if (src.startsWith("/")) src = "https://iqdb.org" + src;
+
+        let width = 0, height = 0, similarity = 85;
+        const resMatch = rowContent.match(/(\d+)\s*[x×]\s*(\d+)/i);
+        if (resMatch) {
+          width = parseInt(resMatch[1], 10);
+          height = parseInt(resMatch[2], 10);
+        }
+        const simMatch = rowContent.match(/([\d.]+)%\s*similarity/i);
+        if (simMatch) {
+          similarity = parseFloat(simMatch[1]);
+        }
+
+        const primaryService = detectIqdbService(href);
+        formattedResults.push({
+          candidateUrl: href,
+          sourcePageUrl: href,
+          thumbnailUrl: src,
+          title: getIqdbTitleForService(primaryService),
+          similarity,
+          width,
+          height,
+          resolutionText: width && height ? `${width}x${height}` : "",
+          service: primaryService
+        });
+
+        // IQDB sometimes nests a secondary mirror link (e.g. Gelbooru) inside <span class="el"><a href="...">
+        const secondaryRegex = /<span class=["']el["']>\s*<a href=["']([^"']+)["']>/g;
+        let secMatch;
+        while ((secMatch = secondaryRegex.exec(rowContent)) !== null) {
+          let secHref = secMatch[1];
+          if (secHref.startsWith("//")) secHref = "https:" + secHref;
+          const secService = detectIqdbService(secHref);
+          if (secService !== primaryService) {
+            formattedResults.push({
+              candidateUrl: secHref,
+              sourcePageUrl: secHref,
+              thumbnailUrl: src,
+              title: getIqdbTitleForService(secService),
+              similarity,
+              width,
+              height,
+              resolutionText: width && height ? `${width}x${height}` : "",
+              service: secService
+            });
+          }
+        }
+      }
+
+      const payload = { success: true, results: formattedResults };
+      iqdbCache.set(tempUrl, { expiresAt: Date.now() + 5 * 60 * 1000, payload });
+      return payload;
+    } catch (error: any) {
+      return { success: false, results: [], error: error.message };
+    } finally {
+      iqdbInFlight.delete(tempUrl);
+    }
+  })();
+
+  iqdbInFlight.set(tempUrl, runPromise);
+  return runPromise;
+}
 
 // Proxy route for IQDB automatic search matching
 app.post("/api/search-iqdb", async (req, res) => {
@@ -280,63 +561,40 @@ app.post("/api/search-iqdb", async (req, res) => {
     if (!tempUrl) {
       return res.status(400).json({ error: "Missing tempUrl param" });
     }
-    const targetUrl = `https://iqdb.org/?url=${encodeURIComponent(tempUrl)}`;
-    const result = await fetch(targetUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-      }
-    });
-
-    const html = await result.text();
-    if (result.status === 403 || html.includes("Just a moment...") || html.includes("Cloudflare")) {
-       return res.json({ success: false, error: "cloudflare_block" });
-    }
-    if (result.status === 429 || html.includes("rate limit") || html.includes("3 searches every 30 seconds")) {
-       return res.json({ success: false, error: "rate_limit" });
-    }
-    if (!result.ok) {
-      throw new Error(`IQDB returned status code ${result.status}`);
-    }
-
-    const formattedResults: any[] = [];
-    const blockRegex = /<td class='image'>\s*<a href="([^"]+)"><img.*?src="([^"]+)".*?<\/a>([\s\S]*?)<\/table>/g;
-    let match;
-    while ((match = blockRegex.exec(html)) !== null) {
-      let href = match[1];
-      let src = match[2];
-      let rowContent = match[3];
-
-      if (href.startsWith("//")) href = "https:" + href;
-      if (src.startsWith("/")) src = "https://iqdb.org" + src;
-      
-      let width = 0, height = 0, similarity = 85;
-      const resMatch = rowContent.match(/(\d+)\s*[x×]\s*(\d+)/i);
-      if (resMatch) {
-         width = parseInt(resMatch[1], 10);
-         height = parseInt(resMatch[2], 10);
-      }
-      const simMatch = rowContent.match(/([\d.]+)%\s*similarity/i);
-      if (simMatch) {
-         similarity = parseFloat(simMatch[1]);
-      }
-
-      formattedResults.push({
-        candidateUrl: href,
-        sourcePageUrl: href,
-        thumbnailUrl: src,
-        title: href.includes("danbooru") ? "Danbooru Source File" : href.includes("gelbooru") ? "Gelbooru Source File" : "Anime Fanart Match",
-        similarity,
-        width,
-        height,
-        resolutionText: width && height ? `${width}x${height}` : ""
-      });
-    }
-
-    res.json({ success: true, results: formattedResults });
+    const payload = await fetchIqdbShared(tempUrl);
+    res.json(payload);
   } catch (error: any) {
     res.json({ success: false, results: [], error: error.message });
   }
 });
+
+// IQDB-backed service routes for Gelbooru, Sankaku, e-shuushuu, Zerochan, Anime-Pictures
+for (const [routePath, serviceKey] of [
+  ["/api/search-gelbooru", "gelbooru"],
+  ["/api/search-sankaku", "sankaku"],
+  ["/api/search-eshuushuu", "e-shuushuu"],
+  ["/api/search-zerochan", "zerochan"],
+  ["/api/search-animepictures", "anime-pictures"]
+] as const) {
+  app.post(routePath, async (req, res) => {
+    try {
+      const { tempUrl } = req.body;
+      if (!tempUrl) {
+        return res.status(400).json({ error: "Missing tempUrl param" });
+      }
+      const payload = await fetchIqdbShared(tempUrl);
+      if (!payload.success) {
+        return res.json(payload);
+      }
+      res.json({
+        success: true,
+        results: payload.results.filter(item => item.service === serviceKey)
+      });
+    } catch (error: any) {
+      res.json({ success: false, results: [], error: error.message });
+    }
+  });
+}
 
 // Proxy route for Danbooru automatic search matching
 app.post("/api/search-danbooru", async (req, res) => {
@@ -405,68 +663,7 @@ app.post("/api/search-danbooru", async (req, res) => {
   }
 });
 
-// Proxy route for Yandex automatic search matching
-app.post("/api/search-yandex", async (req, res) => {
-  try {
-    const { tempUrl } = req.body;
-    if (!tempUrl) {
-      return res.status(400).json({ error: "Missing tempUrl param" });
-    }
-    const targetUrl = `https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(tempUrl)}`;
-    const result = await fetch(targetUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-      }
-    });
 
-    if (!result.ok) {
-      throw new Error(`Yandex returned status code ${result.status}`);
-    }
-
-    const html = await result.text();
-    if (html.includes("The service is under construction") || html.includes("We will be back soon") || html.includes("The&nbsp;service&nbsp;is under construction") || html.includes("The service is temporarily unavailable")) {
-        return res.json({ success: false, error: "service_down", message: "Yandex service is under construction." });
-    }
-    const formattedResults: any[] = [];
-    const blockRegex = /<a href="([^"]+)" class="(?=[^>]*\bserp-item__link\b)[^>]*">([\s\S]*?)<\/a>/gs;
-    let match;
-    while ((match = blockRegex.exec(html)) !== null) {
-      let href = match[1];
-      let blockContent = match[2];
-      
-      let src = "";
-      const imgMatch = blockContent.match(/<img.*?src="([^"]+)"/);
-      if (imgMatch) {
-         src = imgMatch[1];
-      }
-      if (src.startsWith("//")) src = "https:" + src;
-
-      let width = 0, height = 0;
-      const resMatch = blockContent.match(/(\d+)\s*[xX×]\s*(\d+)/);
-      if (resMatch) {
-         width = parseInt(resMatch[1], 10);
-         height = parseInt(resMatch[2], 10);
-      }
-
-      if (src) {
-        formattedResults.push({
-          candidateUrl: href,
-          sourcePageUrl: href,
-          thumbnailUrl: src.replace("&amp;", "&"),
-          title: "Yandex Image Match",
-          similarity: 80,
-          width,
-          height,
-          resolutionText: width && height ? `${width}x${height}` : ""
-        });
-      }
-    }
-
-    res.json({ success: true, results: formattedResults });
-  } catch (error: any) {
-    res.json({ success: false, results: [], error: error.message });
-  }
-});
 app.post("/api/search-ascii2d", async (req, res) => {
   try {
     const { tempUrl } = req.body;
@@ -516,7 +713,7 @@ app.post("/api/search-ascii2d", async (req, res) => {
           candidateUrl: href,
           sourcePageUrl: href,
           thumbnailUrl: src,
-          title: href.includes("pixiv") ? "Pixiv Artwork Match" : href.includes("twitter") ? "Twitter Original Post" : "Ascii2d Index Match",
+          title: href.includes("pixiv") ? "Pixiv Artwork Match" : "Ascii2d Index Match",
           similarity: 80,
           width,
           height,
@@ -677,7 +874,7 @@ app.get("/api/temp-images/:id", (req, res) => {
 
   if (img.expireAt < Date.now()) {
     tempStore.delete(id);
-    return res.status(410).send("Error: This temporary URL has expired (10-30 minutes window exceeded)");
+    return res.status(410).send("Error: This temporary URL has expired (10-120 minutes window exceeded)");
   }
 
   try {

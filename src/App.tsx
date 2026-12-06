@@ -28,8 +28,6 @@ import { calculateSHA256, computeAverageHash, computeDifferenceHash, computePerc
 import { UploadedImage, SearchResult, GlobalConfig, ImageMatchTier } from "./types";
 import { PublicImagePayload, AdapterSearchResult, ALL_ADAPTERS } from "./lib/searchAdapters";
 
-const SAME_RES_LARGER_FILE_RATIO = 1.05;
-
 function formatFileSize(bytes?: number): string {
   if (!bytes || bytes <= 0) return "未知大小";
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -51,8 +49,6 @@ export default function App() {
   const [config, setConfig] = useState<GlobalConfig>({
     expireMinutes: 15,
     autoLoopIntervalMs: 2000,
-    autoProcess: true,
-    maxSizeMB: 50,
     batchOpenLimit: 10
   });
   const [showConfig, setShowConfig] = useState<boolean>(false);
@@ -252,7 +248,7 @@ export default function App() {
       // 2. Generate upload temp URL
       updateImageState(currentImage.id, { status: "uploading" });
 
-      // Send to server to store as temporary accessible link (10~30 mins)
+      // Send to server to store as temporary accessible link (10~120 mins)
       const uploadRes = await fetch("/api/upload", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -345,7 +341,7 @@ export default function App() {
               resolutionText: ar.resolutionText,
               fileSizeBytes: ar.fileSizeBytes,
               score: ar.similarity ? ar.similarity * 100 : undefined,
-              isSameImage: ar.similarity ? ar.similarity > 0.8 : true, // more lenient since we trust the engine's list
+              isSameImage: ar.similarity ? ar.similarity >= 0.8 : true, // more lenient since we trust the engine's list
               isSimilar: ar.similarity ? ar.similarity > 0.4 : true,
               platform: adapterResult.engine,
               isManualLink: false,
@@ -371,10 +367,10 @@ export default function App() {
 
       for (let k = 0; k < searchResults.length; k++) {
         const res = searchResults[k];
-        if (res.foundImageUrl && !res.isManualLink) {
+        if ((res.foundImageUrl || res.url) && !res.isManualLink) {
              let isSame = false;
              // Rely purely on the web parsed similarity and engine trust to establish isSameImage
-             if (res.score && res.score > 80) isSame = true;
+             if (res.score && res.score >= 80) isSame = true;
              else if (!res.score && res.width && res.height) isSame = true; // lenient fallback for engines without explicit similarity
 
              verifiedResults.push({
@@ -391,6 +387,24 @@ export default function App() {
       const localPixels = width * height;
       const localSizeBytes = currentImage.size;
 
+      const isHigherDimResult = (r: SearchResult) => {
+        const rW = r.width || 0;
+        const rH = r.height || 0;
+        return rW > 0 && rH > 0 && rW * rH > localPixels;
+      };
+
+      const isSameDimLargerFileResult = (r: SearchResult) => {
+        const rW = r.width || 0;
+        const rH = r.height || 0;
+        const sameDims = (rW === width && rH === height) || (rW === height && rH === width);
+        return (
+          !isHigherDimResult(r) &&
+          sameDims &&
+          typeof r.fileSizeBytes === "number" &&
+          r.fileSizeBytes > localSizeBytes
+        );
+      };
+
       // Sort verified results:
       // 1. Same image with higher resolution (by pixels desc, then fileSizeBytes desc)
       // 2. Same image with same resolution & larger file size (by fileSizeBytes desc)
@@ -401,18 +415,8 @@ export default function App() {
           if (r.isBlocked) return 5;
           if (r.isManualLink) return 6;
           if (r.isServiceDown) return 7;
-          const rPix = (r.width || 0) * (r.height || 0);
-          if (r.isSameImage && r.foundImageUrl && rPix > localPixels) return 1;
-          if (
-            r.isSameImage &&
-            r.foundImageUrl &&
-            r.width === width &&
-            r.height === height &&
-            r.fileSizeBytes &&
-            r.fileSizeBytes > localSizeBytes * SAME_RES_LARGER_FILE_RATIO
-          ) {
-            return 2;
-          }
+          if (r.isSameImage && (r.url || r.foundImageUrl) && isHigherDimResult(r)) return 1;
+          if (r.isSameImage && (r.url || r.foundImageUrl) && isSameDimLargerFileResult(r)) return 2;
           if (r.isSameImage) return 3;
           return 4;
         };
@@ -425,25 +429,16 @@ export default function App() {
         return (b.fileSizeBytes || 0) - (a.fileSizeBytes || 0);
       });
 
-      // Three-tier classification:
-      // 1. higher_res: searched pixel area > local pixel area (tie-break by largest fileSizeBytes)
-      // 2. same_res_larger_file: searched dimensions === local dimensions && searched fileSizeBytes > local * 1.05
+      // Three-tier classification (check dimensions first, then file size):
+      // 1. higher_res: searched dimensions > local dimensions (tie-break by largest fileSizeBytes)
+      // 2. same_res_larger_file: searched dimensions === local dimensions && searched fileSizeBytes > localSizeBytes
       // 3. already_highest: neither found -> excluded from batch open & sorted to bottom
       const sameImageCandidates = verifiedResults.filter(
-        res => res.isSameImage && res.foundImageUrl && !res.isManualLink && (res.width || 0) > 0 && (res.height || 0) > 0
+        res => res.isSameImage && Boolean(res.url || res.foundImageUrl) && !res.isManualLink && (res.width || 0) > 0 && (res.height || 0) > 0
       );
 
-      const higherResCandidates = sameImageCandidates.filter(
-        res => (res.width || 0) * (res.height || 0) > localPixels
-      );
-
-      const sameResLargerFileCandidates = sameImageCandidates.filter(
-        res =>
-          res.width === width &&
-          res.height === height &&
-          typeof res.fileSizeBytes === "number" &&
-          res.fileSizeBytes > localSizeBytes * SAME_RES_LARGER_FILE_RATIO
-      );
+      const higherResCandidates = sameImageCandidates.filter(isHigherDimResult);
+      const sameResLargerFileCandidates = sameImageCandidates.filter(isSameDimLargerFileResult);
 
       let matchTier: ImageMatchTier = "already_highest";
       let bestCandidate: SearchResult | undefined = undefined;
@@ -564,24 +559,19 @@ export default function App() {
       if (firstPending) {
         targetId = firstPending.id;
       } else {
-        // Re-run all that fit the size limit
-        setImages(prev => prev.map(img => {
-          if ((img.size / (1024 * 1024)) <= config.maxSizeMB) {
-            return {
-              ...img,
-              status: "pending",
-              searchResults: [],
-              selectedMatchUrl: undefined,
-              matchTier: undefined,
-              selectedMatchSizeBytes: undefined,
-              selectedMatchWidth: undefined,
-              selectedMatchHeight: undefined,
-              selectedMatchEngine: undefined,
-              openedHighRes: false
-            };
-          }
-          return img;
-        }));
+        // Re-run all images in the queue
+        setImages(prev => prev.map(img => ({
+          ...img,
+          status: "pending",
+          searchResults: [],
+          selectedMatchUrl: undefined,
+          matchTier: undefined,
+          selectedMatchSizeBytes: undefined,
+          selectedMatchWidth: undefined,
+          selectedMatchHeight: undefined,
+          selectedMatchEngine: undefined,
+          openedHighRes: false
+        })));
         const firstImg = sortedAndFilteredImages[0];
         targetId = firstImg ? firstImg.id : null;
       }
@@ -654,7 +644,6 @@ export default function App() {
   };
 
   const sortedAndFilteredImages = [...images]
-    .filter(img => (img.size / (1024 * 1024)) <= config.maxSizeMB)
     .sort((a, b) => {
       // 1. Prioritize active searching / pending / completed status groupings
       const prioA = getStatusPriority(a.status);
@@ -727,13 +716,20 @@ export default function App() {
     
     // Open in separate windows automatically with slight stagger
     const urls = [
-      { name: "Google Lens", link: `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(url)}` },
-      { name: "SauceNAO", link: `https://saucenao.com/search.php?url=${encodeURIComponent(url)}` },
       { name: "TinEye", link: `https://tineye.com/search?url=${encodeURIComponent(url)}` },
+      { name: "ascii2d", link: `https://ascii2d.net/search/url/${encodeURIComponent(url)}` },
+      { name: "Konachan", link: `https://konachan.com/post/similar?url=${encodeURIComponent(url)}` },
+      { name: "yande.re", link: `https://yande.re/post/similar?url=${encodeURIComponent(url)}` },
+      { name: "SauceNAO", link: `https://saucenao.com/search.php?url=${encodeURIComponent(url)}` },
+      { name: "Pixiv (SauceNAO)", link: `https://saucenao.com/search.php?db=5&url=${encodeURIComponent(url)}` },
       { name: "Danbooru", link: `https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(url)}` },
       { name: "iqdb", link: `https://iqdb.org/?url=${encodeURIComponent(url)}` },
-      { name: "Yandex", link: `https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(url)}` },
-      { name: "ascii2d", link: `https://ascii2d.net/search/url/${encodeURIComponent(url)}` }
+      { name: "Gelbooru", link: `https://gelbooru.iqdb.org/?url=${encodeURIComponent(url)}` },
+      { name: "Sankaku", link: `https://sankaku.iqdb.org/?url=${encodeURIComponent(url)}` },
+      { name: "e-shuushuu", link: `https://e-shuushuu.iqdb.org/?url=${encodeURIComponent(url)}` },
+      { name: "Zerochan", link: `https://zerochan.iqdb.org/?url=${encodeURIComponent(url)}` },
+      { name: "Anime-Pictures", link: `https://anime-pictures.iqdb.org/?url=${encodeURIComponent(url)}` },
+      { name: "Google Lens", link: `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(url)}` }
     ];
 
     let blocked = false;
@@ -869,16 +865,6 @@ export default function App() {
             <Settings className="w-4 h-4" />
             <span className="hidden md:inline">設定</span>
           </button>
-          
-          <button
-            id="btn-clear-all"
-            onClick={handleClearAll}
-            disabled={images.length === 0}
-            className="px-3.5 py-1.5 rounded-lg bg-red-950/20 hover:bg-red-950/40 border border-red-900/30 text-red-300 text-sm font-medium transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <Trash2 className="w-4 h-4" />
-            <span>清空所有</span>
-          </button>
         </div>
       </header>
 
@@ -901,12 +887,12 @@ export default function App() {
             
             <div className="grid grid-cols-1 md:grid-cols-4 gap-6 pl-2">
               <div>
-                <label className="block text-xs text-slate-400 mb-1.5 font-medium">外部隨機 URL 有效期限 (10 ~ 30分鐘)</label>
+                <label className="block text-xs text-slate-400 mb-1.5 font-medium">外部隨機 URL 有效期限 (10 ~ 120分鐘)</label>
                 <div className="flex items-center gap-3">
                   <input
                     type="range"
                     min="10"
-                    max="30"
+                    max="120"
                     value={config.expireMinutes}
                     onChange={(e) => setConfig({ ...config, expireMinutes: Number(e.target.value) })}
                     className="w-full accent-indigo-500 h-1.5 bg-slate-800 rounded-lg cursor-pointer"
@@ -941,24 +927,6 @@ export default function App() {
               </div>
 
               <div>
-                <label className="block text-xs text-slate-400 mb-1.5 font-medium">是否只顯示該大小以下的圖</label>
-                <div className="flex items-center gap-3">
-                  <input
-                    type="range"
-                    min="3"
-                    max="50"
-                    value={config.maxSizeMB}
-                    onChange={(e) => setConfig({ ...config, maxSizeMB: Number(e.target.value) })}
-                    className="w-full accent-indigo-500 h-1.5 bg-slate-800 rounded-lg cursor-pointer"
-                  />
-                  <span className="text-sm font-slate-200 bg-indigo-500/10 text-indigo-400 px-2 py-0.5 rounded border border-indigo-400/20 shrink-0">
-                    {config.maxSizeMB} MB 以下
-                  </span>
-                </div>
-                <span className="text-[10px] text-slate-500 mt-1 block">滑桿範圍 3MB 到 50MB，隱藏不顯示超過設定值的圖檔。</span>
-              </div>
-
-              <div>
                 <label className="block text-xs text-slate-400 mb-1.5 font-medium">一鍵開啟最清晰原圖上限數量</label>
                 <div className="flex items-center gap-3">
                   <input
@@ -988,21 +956,6 @@ export default function App() {
                   />
                 </div>
                 <span className="text-[10px] text-slate-500 mt-1 block">留空則不使用。</span>
-              </div>
-
-              <div className="flex items-center">
-                <label className="flex items-center gap-2 cursor-pointer user-select-none">
-                  <input
-                    type="checkbox"
-                    checked={config.autoProcess}
-                    onChange={(e) => setConfig({ ...config, autoProcess: e.target.checked })}
-                    className="w-4 h-4 rounded border-white/10 text-indigo-600 focus:ring-indigo-500 bg-slate-900"
-                  />
-                  <div className="text-xs">
-                    <span className="block text-slate-300 font-medium">添加圖片後自動執行分析</span>
-                    <span className="block text-[10px] text-slate-500">上傳拖入檔案立刻自動跑雜湊、上傳、分析、搜尋</span>
-                  </div>
-                </label>
               </div>
             </div>
           </div>
@@ -1128,7 +1081,17 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                id="btn-clear-all"
+                onClick={handleClearAll}
+                disabled={images.length === 0}
+                className="px-3 py-2 rounded-lg bg-red-950/20 hover:bg-red-950/40 border border-red-900/30 text-red-300 text-xs font-semibold transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>清空所有</span>
+              </button>
+
               {isProcessing ? (
                 <button
                   id="btn-pipeline-pause"
@@ -1260,9 +1223,9 @@ export default function App() {
               {sortedAndFilteredImages.length === 0 ? (
                 <div className="h-full flex flex-col items-center justify-center text-slate-500 py-16">
                   <FileImage className="w-12 h-12 stroke-1 opacity-40 mb-3" />
-                  <p className="text-sm font-medium text-slate-400">目前無符合條件的圖片</p>
-                  <p className="text-[11px] text-slate-500 mt-1 text-center max-w-[200px]">
-                    可能因為檔案大小超過設定限制。可調整上方滑桿。
+                  <p className="text-sm font-medium text-slate-400">目前尚未上傳任何圖片</p>
+                  <p className="text-[11px] text-slate-500 mt-1 text-center max-w-[220px]">
+                    請拖曳或選取圖片／資料夾加入分析佇列。
                   </p>
                 </div>
               ) : (
@@ -1616,7 +1579,7 @@ export default function App() {
                       </div>
                       <p className="text-xs text-slate-300 font-medium animate-pulse">正在透過多引擎逆向檢星，鎖定最高畫質代碼...</p>
                       <p className="text-[10px] text-slate-500 mt-2 leading-relaxed">
-                        目前搜尋順序：TinEye ⮕ Ascii2d ⮕ SauceNAO ⮕ Danbooru ⮕ iqdb ⮕ Yandex ⮕ Google ⮕ Twitter ⮕ Facebook
+                        目前搜尋順序（檔案大小與尺寸優先 ⮕ 相似度）：TinEye ⮕ Ascii2d ⮕ Konachan ⮕ yande.re ⮕ SauceNAO ⮕ Pixiv ⮕ Danbooru ⮕ iqdb ⮕ Gelbooru ⮕ Sankaku ⮕ e-shuushuu ⮕ Zerochan ⮕ Anime-Pictures ⮕ Google
                       </p>
                     </div>
                   ) : selectedImage.searchResults.length === 0 ? (
@@ -1695,7 +1658,7 @@ export default function App() {
                               <span>此圖已是最高解析度</span>
                             </div>
                             <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                              目前搜尋結果中沒有解析度高於 <strong className="text-slate-300">{selectedImage.width}×{selectedImage.height}</strong> 的原圖，也無同尺寸但檔案明顯大於 <strong className="text-slate-300">{formatFileSize(selectedImage.size)}</strong> 的版本，已自動排到佇列最下方並從批次開啟清單中排除。
+                              目前搜尋結果中沒有解析度高於 <strong className="text-slate-300">{selectedImage.width}×{selectedImage.height}</strong> 的原圖，也無同尺寸但檔案大於 <strong className="text-slate-300">{formatFileSize(selectedImage.size)}</strong> 的版本，已自動排到佇列最下方並從批次開啟清單中排除。
                             </p>
                           </div>
                         </div>
@@ -1704,13 +1667,15 @@ export default function App() {
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-1">
                         {selectedImage.searchResults.map((res, i) => {
                           const localPixels = selectedImage.width * selectedImage.height;
-                          const resPixels = (res.width || 0) * (res.height || 0);
-                          const isLargerRes = !res.isManualLink && res.isSameImage && Boolean(res.foundImageUrl) && resPixels > localPixels;
-                          const isLargerFileSameRes = !isLargerRes && !res.isManualLink && res.isSameImage && Boolean(res.foundImageUrl) &&
-                            res.width === selectedImage.width &&
-                            res.height === selectedImage.height &&
+                          const resW = res.width || 0;
+                          const resH = res.height || 0;
+                          const resPixels = resW * resH;
+                          const sameDims = (resW === selectedImage.width && resH === selectedImage.height) || (resW === selectedImage.height && resH === selectedImage.width);
+                          const isLargerRes = !res.isManualLink && res.isSameImage && Boolean(res.url || res.foundImageUrl) && resPixels > localPixels;
+                          const isLargerFileSameRes = !isLargerRes && !res.isManualLink && res.isSameImage && Boolean(res.url || res.foundImageUrl) &&
+                            sameDims &&
                             typeof res.fileSizeBytes === "number" &&
-                            res.fileSizeBytes > selectedImage.size * SAME_RES_LARGER_FILE_RATIO;
+                            res.fileSizeBytes > selectedImage.size;
                           
                           return (
                             <div
@@ -1756,16 +1721,23 @@ export default function App() {
                                   )}
 
                                   <span className={`text-sm px-3.5 py-1.5 rounded-lg border-2 font-bold tracking-wide shadow-sm flex items-center justify-center ${
-                                    res.engine.toLowerCase() === 'google' ? 'bg-red-500/10 text-red-500 border-red-500/30' :
-                                    res.engine.toLowerCase() === 'yandex' ? 'bg-yellow-500/10 text-yellow-500 border-yellow-500/30' :
-                                    res.engine.toLowerCase() === 'saucenao' ? 'bg-amber-500/10 text-amber-500 border-amber-500/30' :
                                     res.engine.toLowerCase() === 'tineye' ? 'bg-blue-500/10 text-blue-400 border-blue-500/30' :
                                     res.engine.toLowerCase() === 'ascii2d' ? 'bg-pink-500/10 text-pink-500 border-pink-500/30' :
-                                    res.engine.toLowerCase() === 'iqdb' ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/30' :
+                                    res.engine.toLowerCase() === 'konachan' ? 'bg-orange-500/10 text-orange-400 border-orange-500/30' :
+                                    res.engine.toLowerCase() === 'yandere' ? 'bg-rose-500/10 text-rose-400 border-rose-500/30' :
+                                    res.engine.toLowerCase() === 'saucenao' ? 'bg-amber-500/10 text-amber-500 border-amber-500/30' :
+                                    res.engine.toLowerCase() === 'pixiv' ? 'bg-sky-500/10 text-sky-400 border-sky-500/30' :
                                     res.engine.toLowerCase() === 'danbooru' ? 'bg-[#3e5dfd]/10 text-[#607dff] border-[#3e5dfd]/30' :
+                                    res.engine.toLowerCase() === 'iqdb' ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/30' :
+                                    res.engine.toLowerCase() === 'gelbooru' ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30' :
+                                    res.engine.toLowerCase() === 'sankaku' ? 'bg-purple-500/10 text-purple-400 border-purple-500/30' :
+                                    res.engine.toLowerCase() === 'e-shuushuu' ? 'bg-lime-500/10 text-lime-400 border-lime-500/30' :
+                                    res.engine.toLowerCase() === 'zerochan' ? 'bg-teal-500/10 text-teal-400 border-teal-500/30' :
+                                    res.engine.toLowerCase() === 'anime-pictures' ? 'bg-violet-500/10 text-violet-400 border-violet-500/30' :
+                                    res.engine.toLowerCase() === 'google' ? 'bg-red-500/10 text-red-500 border-red-500/30' :
                                     'bg-slate-500/10 text-slate-400 border-slate-500/30'
                                   }`}>
-                                    {res.engine}
+                                    {res.engine === 'yandere' ? 'yande.re' : res.engine}
                                   </span>
                                 </div>
 
@@ -1830,12 +1802,36 @@ export default function App() {
                     </span>
                     <div className="flex flex-wrap gap-2">
                       <a
-                        href={`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(selectedImage.tempUrl)}`}
+                        href={`https://tineye.com/search?url=${encodeURIComponent(selectedImage.tempUrl)}`}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-xs bg-red-500/10 hover:bg-red-500/20 text-red-500 hover:text-red-400 border border-red-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                        className="text-xs bg-blue-500/10 hover:bg-blue-500/20 text-blue-400 hover:text-blue-300 border border-blue-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
                       >
-                        Google Search
+                        TinEye
+                      </a>
+                      <a
+                        href={`https://ascii2d.net/search/url/${encodeURIComponent(selectedImage.tempUrl)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs bg-pink-500/10 hover:bg-pink-500/20 text-pink-500 hover:text-pink-400 border border-pink-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                      >
+                        ascii2d
+                      </a>
+                      <a
+                        href={`https://konachan.com/post/similar?url=${encodeURIComponent(selectedImage.tempUrl)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs bg-orange-500/10 hover:bg-orange-500/20 text-orange-400 hover:text-orange-300 border border-orange-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                      >
+                        Konachan
+                      </a>
+                      <a
+                        href={`https://yande.re/post/similar?url=${encodeURIComponent(selectedImage.tempUrl)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 hover:text-rose-300 border border-rose-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                      >
+                        yande.re
                       </a>
                       <a
                         href={`https://saucenao.com/search.php?url=${encodeURIComponent(selectedImage.tempUrl)}`}
@@ -1846,12 +1842,12 @@ export default function App() {
                         SauceNAO
                       </a>
                       <a
-                        href={`https://tineye.com/search?url=${encodeURIComponent(selectedImage.tempUrl)}`}
+                        href={`https://saucenao.com/search.php?db=5&url=${encodeURIComponent(selectedImage.tempUrl)}`}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-xs bg-blue-500/10 hover:bg-blue-500/20 text-blue-400 hover:text-blue-300 border border-blue-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                        className="text-xs bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 hover:text-sky-300 border border-sky-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
                       >
-                        TinEye
+                        Pixiv
                       </a>
                       <a
                         href={`https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(selectedImage.tempUrl)}`}
@@ -1870,20 +1866,52 @@ export default function App() {
                         iqdb
                       </a>
                       <a
-                        href={`https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(selectedImage.tempUrl)}`}
+                        href={`https://gelbooru.iqdb.org/?url=${encodeURIComponent(selectedImage.tempUrl)}`}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-xs bg-yellow-500/10 hover:bg-yellow-500/20 text-yellow-500 hover:text-yellow-400 border border-yellow-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                        className="text-xs bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 hover:text-cyan-300 border border-cyan-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
                       >
-                        Yandex
+                        Gelbooru
                       </a>
                       <a
-                        href={`https://ascii2d.net/search/url/${encodeURIComponent(selectedImage.tempUrl)}`}
+                        href={`https://sankaku.iqdb.org/?url=${encodeURIComponent(selectedImage.tempUrl)}`}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-xs bg-pink-500/10 hover:bg-pink-500/20 text-pink-500 hover:text-pink-400 border border-pink-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                        className="text-xs bg-purple-500/10 hover:bg-purple-500/20 text-purple-400 hover:text-purple-300 border border-purple-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
                       >
-                        ascii2d
+                        Sankaku
+                      </a>
+                      <a
+                        href={`https://e-shuushuu.iqdb.org/?url=${encodeURIComponent(selectedImage.tempUrl)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs bg-lime-500/10 hover:bg-lime-500/20 text-lime-400 hover:text-lime-300 border border-lime-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                      >
+                        e-shuushuu
+                      </a>
+                      <a
+                        href={`https://zerochan.iqdb.org/?url=${encodeURIComponent(selectedImage.tempUrl)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs bg-teal-500/10 hover:bg-teal-500/20 text-teal-400 hover:text-teal-300 border border-teal-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                      >
+                        Zerochan
+                      </a>
+                      <a
+                        href={`https://anime-pictures.iqdb.org/?url=${encodeURIComponent(selectedImage.tempUrl)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs bg-violet-500/10 hover:bg-violet-500/20 text-violet-400 hover:text-violet-300 border border-violet-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                      >
+                        Anime-Pictures
+                      </a>
+                      <a
+                        href={`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(selectedImage.tempUrl)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs bg-red-500/10 hover:bg-red-500/20 text-red-500 hover:text-red-400 border border-red-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
+                      >
+                        Google Search
                       </a>
                     </div>
                   </div>

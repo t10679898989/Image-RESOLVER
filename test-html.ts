@@ -16,12 +16,6 @@ async function testApi() {
   });
   fs.writeFileSync("tineye.html", await tineyeRes.text());
 
-  // Test Yandex
-  const yxRes = await fetch(`https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(payload.tempUrl)}`, {
-    headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" }
-  });
-  fs.writeFileSync("yandex.html", await yxRes.text());
-  
   // Test Danbooru
   const danbRes = await fetch(`https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(payload.tempUrl)}`, {
     headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" }
