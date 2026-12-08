@@ -15,6 +15,7 @@ export interface SearchResult {
   adapterMode?: string;
   isServiceDown?: boolean;
   isBlocked?: boolean;
+  trustedMatch?: boolean;
 }
 
 export type ImageMatchTier = 'higher_res' | 'same_res_larger_file' | 'already_highest';

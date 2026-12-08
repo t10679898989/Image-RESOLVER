@@ -107,73 +107,151 @@ function parseFileSizeToBytes(text?: string): number | undefined {
   return Math.round(num);
 }
 
-// Proxy route for TinEye automatic search matching
+function dataUrlToBlob(dataUrl: string): { blob: Blob; ext: string } | null {
+  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) return null;
+  const mime = match[1] || "image/jpeg";
+  const buffer = Buffer.from(match[2], "base64");
+  const ext = mime.includes("png") ? "png" : mime.includes("gif") ? "gif" : "jpg";
+  return { blob: new Blob([buffer], { type: mime }), ext };
+}
+
+function isLocalhostUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return ["localhost", "127.0.0.1", "0.0.0.0"].includes(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+// Proxy route for TinEye automatic search matching via JSON API
 app.post("/api/search-tineye", async (req, res) => {
   try {
-    const { tempUrl } = req.body;
-    if (!tempUrl) {
+    const { tempUrl, searchImageDataUrl } = req.body;
+    if (!tempUrl && !searchImageDataUrl) {
       return res.status(400).json({ error: "Missing tempUrl param" });
     }
-    const targetUrl = `https://tineye.com/search?url=${encodeURIComponent(tempUrl)}`;
-    const result = await fetch(targetUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
-      }
-    });
 
-    const html = await result.text();
-    if (result.status === 403 || html.includes("Just a moment...") || html.includes("Cloudflare")) {
-       return res.json({ success: false, error: "cloudflare_block" });
+    const baseHeaders = {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      "Accept": "application/json, text/plain, */*",
+      "Origin": "https://tineye.com",
+      "Referer": "https://tineye.com/"
+    };
+
+    const queryByFileUpload = async (): Promise<Response | null> => {
+      let filePart = typeof searchImageDataUrl === "string" ? dataUrlToBlob(searchImageDataUrl) : null;
+      if (!filePart && tempUrl) {
+        try {
+          const imgRes = await fetch(tempUrl, {
+            headers: { "User-Agent": baseHeaders["User-Agent"] },
+            signal: AbortSignal.timeout(15000)
+          });
+          if (imgRes.ok) {
+            const ct = imgRes.headers.get("content-type") || "image/jpeg";
+            const buf = Buffer.from(await imgRes.arrayBuffer());
+            const ext = ct.includes("png") ? "png" : ct.includes("gif") ? "gif" : "jpg";
+            filePart = { blob: new Blob([buf], { type: ct }), ext };
+          }
+        } catch {
+          // ignore local fetch failure
+        }
+      }
+      if (!filePart) return null;
+      const formData = new FormData();
+      formData.append("image", filePart.blob, `query.${filePart.ext}`);
+      return fetch("https://tineye.com/api/v1/result_json/?sort=size&order=desc&limit=20", {
+        method: "POST",
+        body: formData,
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(25000)
+      });
+    };
+
+    let result: Response | null = null;
+    if (tempUrl && !isLocalhostUrl(tempUrl)) {
+      result = await fetch(
+        `https://tineye.com/api/v1/result_json/?sort=size&order=desc&limit=20&url=${encodeURIComponent(tempUrl)}`,
+        {
+          headers: baseHeaders,
+          signal: AbortSignal.timeout(25000)
+        }
+      );
+      if (result.status === 422) {
+        const uploadedRes = await queryByFileUpload();
+        if (uploadedRes) result = uploadedRes;
+      }
+    } else {
+      result = await queryByFileUpload();
     }
-    if (result.status === 429 || html.includes("rate limit") || html.includes("3 searches every 30 seconds")) {
-       return res.json({ success: false, error: "rate_limit" });
+
+    if (!result) {
+      return res.json({ success: false, results: [], error: "manual_required" });
+    }
+
+    const rawText = await result.text();
+    const lowerText = rawText.toLowerCase();
+    if (
+      result.status === 401 ||
+      result.status === 403 ||
+      lowerText.includes("just a moment...") ||
+      lowerText.includes("cloudflare") ||
+      lowerText.includes("cf_turnstile") ||
+      lowerText.includes("turnstile")
+    ) {
+      return res.json({ success: false, results: [], error: "cloudflare_block" });
+    }
+    if (result.status === 429 || lowerText.includes("rate limit")) {
+      return res.json({ success: false, results: [], error: "rate_limit" });
     }
     if (!result.ok) {
-      throw new Error(`TinEye returned status code ${result.status}`);
+      return res.json({ success: false, results: [], error: `TinEye status ${result.status}` });
     }
 
-    const formattedResults: any[] = [];
-    
-    // TinEye results match structure
-    const blockRegex = /<div class="row match-row.*?">([\s\S]*?)<\/div>\s*<\/div>\s*<\/div>/g;
-    let match;
-    while ((match = blockRegex.exec(html)) !== null) {
-      const block = match[1];
-      
-      let thumbnailUrl = "";
-      const imgMatch = block.match(/<img.*?src="([^"]+)"/);
-      if (imgMatch) {
-        thumbnailUrl = imgMatch[1];
-      }
-      
-      let candidateUrl = "";
-      const linkMatch = block.match(/<a[^>]*href="([^"]+)"[^>]*rel="nofollow"/);
-      if (linkMatch) {
-         candidateUrl = linkMatch[1];
-      }
+    let data: any;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      return res.json({ success: false, results: [], error: "cloudflare_block" });
+    }
 
-      let width = 0, height = 0, sizeText = "";
-      const resMatch = block.match(/>\s*(\d+)\s*[xX]\s*(\d+)\s*,?\s*([^<]+)?</);
-      if (resMatch) {
-         width = parseInt(resMatch[1], 10);
-         height = parseInt(resMatch[2], 10);
-         sizeText = resMatch[3] ? resMatch[3].trim() : "";
-      }
-      const fileSizeBytes = parseFileSizeToBytes(sizeText) ?? parseFileSizeToBytes(block);
-      
-      if (candidateUrl && thumbnailUrl) {
-         formattedResults.push({
-           candidateUrl,
-           sourcePageUrl: candidateUrl,
-           thumbnailUrl,
-           title: "TinEye Match",
-           similarity: 90,
-           width,
-           height,
-           fileSizeBytes,
-           resolutionText: sizeText ? `${width}x${height}, ${sizeText}` : `${width}x${height}`
-         });
+    if (data?.need_turnstile || data?.turnstile_required) {
+      return res.json({ success: false, results: [], error: "cloudflare_block" });
+    }
+
+    const matches = Array.isArray(data?.matches) ? data.matches : [];
+    const querySearchUrl = data?.query_hash
+      ? `https://tineye.com/search/${data.query_hash}`
+      : (tempUrl ? `https://tineye.com/search?url=${encodeURIComponent(tempUrl)}` : "https://tineye.com/");
+
+    const formattedResults: any[] = [];
+    for (const m of matches) {
+      const width = Number(m.width) || 0;
+      const height = Number(m.height) || 0;
+      const fileSizeBytes = typeof m.filesize === "number" && m.filesize > 0 ? m.filesize : undefined;
+      const firstBacklink = Array.isArray(m.backlinks) && m.backlinks.length > 0 ? m.backlinks[0] : null;
+      const directImageUrl = firstBacklink?.url || "";
+      const sourcePageUrl = firstBacklink?.backlink || directImageUrl || querySearchUrl;
+      const candidateUrl = directImageUrl || sourcePageUrl;
+      const thumbnailUrl = m.image_url || "";
+      const score = typeof m.score === "number" ? Math.round(m.score * 10) / 10 : 85;
+      const ext = m.format ? ` (${String(m.format).toUpperCase()})` : "";
+      const sizeStr = fileSizeBytes ? `, ${formatBytesServer(fileSizeBytes)}${ext}` : (ext ? ext : "");
+
+      if (candidateUrl) {
+        formattedResults.push({
+          candidateUrl,
+          sourcePageUrl,
+          thumbnailUrl,
+          title: m.domain ? `TinEye (${m.domain})` : "TinEye Match",
+          similarity: score,
+          width,
+          height,
+          fileSizeBytes,
+          trustedMatch: score >= 40,
+          resolutionText: width && height ? `${width}x${height}${sizeStr}` : ""
+        });
       }
     }
 
@@ -194,18 +272,42 @@ async function searchMoebooruSimilar(options: {
   publicBaseUrl: string;
   siteLabel: string;
   tempUrl: string;
+  searchImageDataUrl?: string;
 }) {
-  const { apiBaseUrl, publicBaseUrl, siteLabel, tempUrl } = options;
-  const targetUrl = `${apiBaseUrl}/post/similar.json?url=${encodeURIComponent(tempUrl)}`;
-  const result = await fetch(targetUrl, {
-    headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-      "Accept": "application/json,text/html,*/*"
-    },
-    signal: AbortSignal.timeout(15000)
-  });
+  const { apiBaseUrl, publicBaseUrl, siteLabel, tempUrl, searchImageDataUrl } = options;
+  const headers = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "application/json,text/html,*/*"
+  };
 
-  const text = await result.text();
+  let result: Response | null = null;
+  let text = "";
+
+  if (tempUrl && !isLocalhostUrl(tempUrl)) {
+    const targetUrl = `${apiBaseUrl}/post/similar.json?url=${encodeURIComponent(tempUrl)}`;
+    result = await fetch(targetUrl, { headers, signal: AbortSignal.timeout(15000) });
+    text = await result.text();
+  }
+
+  if ((!result || !result.ok || text.trim().startsWith("<")) && typeof searchImageDataUrl === "string") {
+    const filePart = dataUrlToBlob(searchImageDataUrl);
+    if (filePart) {
+      const formData = new FormData();
+      formData.append("file", filePart.blob, `query.${filePart.ext}`);
+      result = await fetch(`${apiBaseUrl}/post/similar.json`, {
+        method: "POST",
+        body: formData,
+        headers,
+        signal: AbortSignal.timeout(20000)
+      });
+      text = await result.text();
+    }
+  }
+
+  if (!result) {
+    return { success: false, error: "manual_required", results: [] };
+  }
+
   if (result.status === 403 || text.includes("Just a moment...") || text.includes("Cloudflare")) {
     return { success: false, error: "cloudflare_block", results: [] };
   }
@@ -223,12 +325,39 @@ async function searchMoebooruSimilar(options: {
     throw new Error(`${siteLabel} returned non-JSON response`);
   }
 
+  // If URL fetch returned API error inside HTTP 200 JSON, retry once with file upload
+  if (data?.success === false && typeof searchImageDataUrl === "string" && !text.includes("posts")) {
+    const filePart = dataUrlToBlob(searchImageDataUrl);
+    if (filePart) {
+      const formData = new FormData();
+      formData.append("file", filePart.blob, `query.${filePart.ext}`);
+      const retryRes = await fetch(`${apiBaseUrl}/post/similar.json`, {
+        method: "POST",
+        body: formData,
+        headers,
+        signal: AbortSignal.timeout(20000)
+      });
+      if (retryRes.ok) {
+        try {
+          data = JSON.parse(await retryRes.text());
+        } catch {
+          // keep original data
+        }
+      }
+    }
+  }
+
+  if (data?.success === false) {
+    throw new Error(data.reason || data.message || `${siteLabel} search failed`);
+  }
+
   const posts = Array.isArray(data?.posts) ? data.posts : [];
   const formattedResults = posts.map((post: any) => {
     const width = Number(post.width) || 0;
     const height = Number(post.height) || 0;
     const fileSizeBytes = typeof post.file_size === "number" && post.file_size > 0 ? post.file_size : undefined;
-    const similarity = typeof post.similarity === "number" ? Math.round(post.similarity * 10) / 10 : 85;
+    const parsedSim = Number(post.similarity);
+    const similarity = Number.isFinite(parsedSim) && parsedSim > 0 ? Math.round(parsedSim * 10) / 10 : 85;
     let thumbnailUrl = post.preview_url || post.sample_url || "";
     if (thumbnailUrl.startsWith("//")) thumbnailUrl = "https:" + thumbnailUrl;
     const candidateUrl = `${publicBaseUrl}/post/show/${post.id}`;
@@ -251,19 +380,32 @@ async function searchMoebooruSimilar(options: {
   return { success: true, results: formattedResults };
 }
 
-// Proxy route for Konachan automatic search matching (returns size + dimensions + similarity)
+// Proxy route for Konachan automatic search matching (returns size + dimensions + similarity; falls back to IQDB for explicit posts)
 app.post("/api/search-konachan", async (req, res) => {
   try {
-    const { tempUrl } = req.body;
-    if (!tempUrl) {
+    const { tempUrl, searchImageDataUrl } = req.body;
+    if (!tempUrl && !searchImageDataUrl) {
       return res.status(400).json({ error: "Missing tempUrl param" });
     }
     const payload = await searchMoebooruSimilar({
       apiBaseUrl: "https://konachan.net",
       publicBaseUrl: "https://konachan.com",
       siteLabel: "Konachan",
-      tempUrl
+      tempUrl: tempUrl || "",
+      searchImageDataUrl
     });
+
+    // konachan.net omits Explicit (R18) posts; if 0 results, fall back to IQDB (which indexes konachan.com including explicit)
+    if (payload.success && payload.results.length === 0) {
+      const iqdbPayload = await fetchIqdbShared(tempUrl || "", searchImageDataUrl);
+      if (iqdbPayload.success) {
+        const konachanFromIqdb = iqdbPayload.results.filter(item => item.service === "konachan");
+        if (konachanFromIqdb.length > 0) {
+          return res.json({ success: true, results: konachanFromIqdb });
+        }
+      }
+    }
+
     res.json(payload);
   } catch (error: any) {
     res.json({ success: false, results: [], error: error.message });
@@ -273,15 +415,16 @@ app.post("/api/search-konachan", async (req, res) => {
 // Proxy route for yande.re automatic search matching (returns size + dimensions + similarity)
 app.post("/api/search-yandere", async (req, res) => {
   try {
-    const { tempUrl } = req.body;
-    if (!tempUrl) {
+    const { tempUrl, searchImageDataUrl } = req.body;
+    if (!tempUrl && !searchImageDataUrl) {
       return res.status(400).json({ error: "Missing tempUrl param" });
     }
     const payload = await searchMoebooruSimilar({
       apiBaseUrl: "https://yande.re",
       publicBaseUrl: "https://yande.re",
       siteLabel: "yande.re",
-      tempUrl
+      tempUrl: tempUrl || "",
+      searchImageDataUrl
     });
     res.json(payload);
   } catch (error: any) {
@@ -294,7 +437,8 @@ async function searchSauceNaoByDb(tempUrl: string, db: number, defaultTitle: str
   const result = await fetch(targetUrl, {
     headers: {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
+    },
+    signal: AbortSignal.timeout(20000)
   });
 
   const html = await result.text();
@@ -336,7 +480,7 @@ async function searchSauceNaoByDb(tempUrl: string, db: number, defaultTitle: str
     }
 
     let candidateUrl = "";
-    const linkMatch = block.match(/<div class="resultcontent">[\s\S]*?<a href="([^"]+)"/);
+    const linkMatch = block.match(/<div class="resultcontent">[\s\S]*?<a[^>]*href="([^"]+)"/);
     if (linkMatch) {
       candidateUrl = linkMatch[1];
     } else {
@@ -405,6 +549,7 @@ interface IqdbParsedItem {
   height: number;
   resolutionText: string;
   service: string;
+  trustedMatch?: boolean;
 }
 
 interface IqdbCacheEntry {
@@ -442,126 +587,211 @@ function getIqdbTitleForService(service: string): string {
   }
 }
 
-async function fetchIqdbShared(tempUrl: string): Promise<{ success: boolean; error?: string; results: IqdbParsedItem[] }> {
+function parseIqdbTables(sectionHtml: string, isMoreSection: boolean): IqdbParsedItem[] {
+  const items: IqdbParsedItem[] = [];
+  const tableRegex = /<table\b[^>]*>((?:(?!<table\b)[\s\S])*?)<\/table>/gi;
+  let tableMatch;
+  while ((tableMatch = tableRegex.exec(sectionHtml)) !== null) {
+    const tableContent = tableMatch[1];
+    // Skip "Your image" block or form tables without a result link inside td.image
+    const imageCellMatch = tableContent.match(
+      /<td[^>]*class=['"]image['"][^>]*>\s*<a\b[^>]*href=['"]([^'"]+)['"][^>]*>\s*<img\b[^>]*src=['"]([^'"]+)['"][^>]*>\s*<\/a>([\s\S]*)/i
+    );
+    if (!imageCellMatch) continue;
+
+    let href = imageCellMatch[1];
+    let src = imageCellMatch[2];
+    const rowContent = imageCellMatch[3];
+
+    if (href.startsWith("//")) href = "https:" + href;
+    if (src.startsWith("/")) src = "https://iqdb.org" + src;
+
+    let width = 0, height = 0, similarity = isMoreSection ? 45 : 85;
+    const resMatch = rowContent.match(/(\d+)\s*[x×]\s*(\d+)/i);
+    if (resMatch) {
+      width = parseInt(resMatch[1], 10);
+      height = parseInt(resMatch[2], 10);
+    }
+    const simMatch = rowContent.match(/([\d.]+)%\s*similarity/i);
+    if (simMatch) {
+      similarity = parseFloat(simMatch[1]);
+    }
+
+    // Filter out very low similarity noise in "Other results" (< 55%)
+    if (isMoreSection && similarity < 55) {
+      continue;
+    }
+
+    const isPrimaryVerified = !isMoreSection && (
+      tableContent.includes("Best match") ||
+      tableContent.includes("Additional match") ||
+      (tableContent.includes("Possible match") && similarity >= 65) ||
+      similarity >= 68
+    );
+
+    const primaryService = detectIqdbService(href);
+    items.push({
+      candidateUrl: href,
+      sourcePageUrl: href,
+      thumbnailUrl: src,
+      title: getIqdbTitleForService(primaryService),
+      similarity,
+      width,
+      height,
+      resolutionText: width && height ? `${width}x${height}` : "",
+      service: primaryService,
+      trustedMatch: isPrimaryVerified
+    });
+
+    const secondaryRegex = /<span class=["']el["']>\s*<a[^>]*href=["']([^"']+)["'][^>]*>/g;
+    let secMatch;
+    while ((secMatch = secondaryRegex.exec(rowContent)) !== null) {
+      let secHref = secMatch[1];
+      if (secHref.startsWith("//")) secHref = "https:" + secHref;
+      const secService = detectIqdbService(secHref);
+      if (secService !== primaryService) {
+        items.push({
+          candidateUrl: secHref,
+          sourcePageUrl: secHref,
+          thumbnailUrl: src,
+          title: getIqdbTitleForService(secService),
+          similarity,
+          width,
+          height,
+          resolutionText: width && height ? `${width}x${height}` : "",
+          service: secService,
+          trustedMatch: isPrimaryVerified
+        });
+      }
+    }
+  }
+  return items;
+}
+
+async function fetchIqdbShared(
+  tempUrl: string,
+  searchImageDataUrl?: string
+): Promise<{ success: boolean; error?: string; results: IqdbParsedItem[] }> {
+  const cacheKey = tempUrl || (searchImageDataUrl ? searchImageDataUrl.slice(0, 128) : "empty");
   const now = Date.now();
-  const cached = iqdbCache.get(tempUrl);
+  const cached = iqdbCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
     return cached.payload;
   }
 
-  const existingPromise = iqdbInFlight.get(tempUrl);
+  const existingPromise = iqdbInFlight.get(cacheKey);
   if (existingPromise) {
     return existingPromise;
   }
 
+  const submitIqdbRequest = async (useFile: boolean) => {
+    const formData = new FormData();
+    if (useFile && typeof searchImageDataUrl === "string") {
+      const filePart = dataUrlToBlob(searchImageDataUrl);
+      if (filePart) {
+        formData.append("file", filePart.blob, `query.${filePart.ext}`);
+      } else if (tempUrl) {
+        formData.append("url", tempUrl);
+      }
+    } else if (tempUrl) {
+      formData.append("url", tempUrl);
+    }
+    for (const sid of ["1", "2", "3", "4", "5", "6", "11", "13"]) {
+      formData.append("service[]", sid);
+    }
+
+    const result = await fetch("https://iqdb.org/", {
+      method: "POST",
+      body: formData,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+      },
+      signal: AbortSignal.timeout(45000)
+    });
+    const html = await result.text();
+    return { result, html };
+  };
+
   const runPromise = (async () => {
     try {
-      const formData = new FormData();
-      formData.append("url", tempUrl);
-      for (const sid of ["1", "2", "3", "4", "5", "6", "11", "13"]) {
-        formData.append("service[]", sid);
+      // Prefer direct JPEG file upload when searchImageDataUrl is present (avoids WebP/size/ImgBB fetch errors)
+      const preferFile = Boolean(searchImageDataUrl);
+      let { result, html } = await submitIqdbRequest(preferFile);
+
+      // If IQDB actually queued our request (not the static JS template), wait briefly and retry once
+      const isQueuedPage =
+        html.includes("Your query has been queued") ||
+        /<[^>]+id=['"]queue['"][^>]*>[^<]*(?:queued|Place in queue)/i.test(html) ||
+        /queue\(\s*\d+/.test(html);
+      if (isQueuedPage && !html.includes("id='pages'") && !html.includes('id="pages"')) {
+        await new Promise(resolve => setTimeout(resolve, 2500));
+        ({ result, html } = await submitIqdbRequest(preferFile));
       }
 
-      const result = await fetch("https://iqdb.org/", {
-        method: "POST",
-        body: formData,
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        },
-        signal: AbortSignal.timeout(25000)
-      });
+      // If URL fetch returned an IQDB error and we have searchImageDataUrl, retry via direct file upload
+      const errMatch = html.match(/<div[^>]*class=['"]err['"][^>]*>([\s\S]*?)<\/div>/i);
+      if (errMatch && !preferFile && searchImageDataUrl) {
+        ({ result, html } = await submitIqdbRequest(true));
+      }
 
-      const html = await result.text();
       if (result.status === 403 || html.includes("Just a moment...") || html.includes("Cloudflare")) {
-        return { success: false, error: "cloudflare_block", results: [] };
+        const failPayload = { success: false, error: "cloudflare_block", results: [] };
+        iqdbCache.set(cacheKey, { expiresAt: Date.now() + 20 * 1000, payload: failPayload });
+        return failPayload;
       }
-      if (result.status === 429 || html.includes("rate limit") || html.includes("Your query has been queued")) {
-        return { success: false, error: "rate_limit", results: [] };
+      const stillQueued =
+        (html.includes("Your query has been queued") ||
+          /<[^>]+id=['"]queue['"][^>]*>[^<]*(?:queued|Place in queue)/i.test(html)) &&
+        !html.includes("id='pages'") &&
+        !html.includes('id="pages"');
+      if (result.status === 429 || html.includes("rate limit") || stillQueued) {
+        const failPayload = { success: false, error: "rate_limit", results: [] };
+        iqdbCache.set(cacheKey, { expiresAt: Date.now() + 20 * 1000, payload: failPayload });
+        return failPayload;
       }
       if (!result.ok) {
         throw new Error(`IQDB returned status code ${result.status}`);
       }
 
-      const formattedResults: IqdbParsedItem[] = [];
-      const tableRegex = /<table>[\s\S]*?<td class='image'>\s*<a href=['"]([^'"]+)['"]><img[^>]*src=['"]([^'"]+)['"][^>]*><\/a>([\s\S]*?)<\/table>/g;
-      let match;
-      while ((match = tableRegex.exec(html)) !== null) {
-        let href = match[1];
-        let src = match[2];
-        const rowContent = match[3];
-
-        if (href.startsWith("//")) href = "https:" + href;
-        if (src.startsWith("/")) src = "https://iqdb.org" + src;
-
-        let width = 0, height = 0, similarity = 85;
-        const resMatch = rowContent.match(/(\d+)\s*[x×]\s*(\d+)/i);
-        if (resMatch) {
-          width = parseInt(resMatch[1], 10);
-          height = parseInt(resMatch[2], 10);
-        }
-        const simMatch = rowContent.match(/([\d.]+)%\s*similarity/i);
-        if (simMatch) {
-          similarity = parseFloat(simMatch[1]);
-        }
-
-        const primaryService = detectIqdbService(href);
-        formattedResults.push({
-          candidateUrl: href,
-          sourcePageUrl: href,
-          thumbnailUrl: src,
-          title: getIqdbTitleForService(primaryService),
-          similarity,
-          width,
-          height,
-          resolutionText: width && height ? `${width}x${height}` : "",
-          service: primaryService
-        });
-
-        // IQDB sometimes nests a secondary mirror link (e.g. Gelbooru) inside <span class="el"><a href="...">
-        const secondaryRegex = /<span class=["']el["']>\s*<a href=["']([^"']+)["']>/g;
-        let secMatch;
-        while ((secMatch = secondaryRegex.exec(rowContent)) !== null) {
-          let secHref = secMatch[1];
-          if (secHref.startsWith("//")) secHref = "https:" + secHref;
-          const secService = detectIqdbService(secHref);
-          if (secService !== primaryService) {
-            formattedResults.push({
-              candidateUrl: secHref,
-              sourcePageUrl: secHref,
-              thumbnailUrl: src,
-              title: getIqdbTitleForService(secService),
-              similarity,
-              width,
-              height,
-              resolutionText: width && height ? `${width}x${height}` : "",
-              service: secService
-            });
-          }
-        }
+      const finalErrMatch = html.match(/<div[^>]*class=['"]err['"][^>]*>([\s\S]*?)<\/div>/i);
+      if (finalErrMatch && !html.includes("id='pages'") && !html.includes('id="pages"')) {
+        const failPayload = { success: false, error: finalErrMatch[1].replace(/<[^>]+>/g, "").trim() || "manual_required", results: [] };
+        iqdbCache.set(cacheKey, { expiresAt: Date.now() + 20 * 1000, payload: failPayload });
+        return failPayload;
       }
 
+      const moreIdx = html.search(/<div[^>]*id=['"]more1['"]/i);
+      const primaryHtml = moreIdx >= 0 ? html.slice(0, moreIdx) : html;
+      const moreHtml = moreIdx >= 0 ? html.slice(moreIdx) : "";
+
+      const primaryResults = parseIqdbTables(primaryHtml, false);
+      const moreResults = moreHtml ? parseIqdbTables(moreHtml, true) : [];
+      const formattedResults = [...primaryResults, ...moreResults];
+
       const payload = { success: true, results: formattedResults };
-      iqdbCache.set(tempUrl, { expiresAt: Date.now() + 5 * 60 * 1000, payload });
+      iqdbCache.set(cacheKey, { expiresAt: Date.now() + 5 * 60 * 1000, payload });
       return payload;
     } catch (error: any) {
-      return { success: false, results: [], error: error.message };
+      const failPayload = { success: false, results: [], error: error.message };
+      iqdbCache.set(cacheKey, { expiresAt: Date.now() + 20 * 1000, payload: failPayload });
+      return failPayload;
     } finally {
-      iqdbInFlight.delete(tempUrl);
+      iqdbInFlight.delete(cacheKey);
     }
   })();
 
-  iqdbInFlight.set(tempUrl, runPromise);
+  iqdbInFlight.set(cacheKey, runPromise);
   return runPromise;
 }
 
 // Proxy route for IQDB automatic search matching
 app.post("/api/search-iqdb", async (req, res) => {
   try {
-    const { tempUrl } = req.body;
-    if (!tempUrl) {
+    const { tempUrl, searchImageDataUrl } = req.body;
+    if (!tempUrl && !searchImageDataUrl) {
       return res.status(400).json({ error: "Missing tempUrl param" });
     }
-    const payload = await fetchIqdbShared(tempUrl);
+    const payload = await fetchIqdbShared(tempUrl || "", searchImageDataUrl);
     res.json(payload);
   } catch (error: any) {
     res.json({ success: false, results: [], error: error.message });
@@ -578,11 +808,11 @@ for (const [routePath, serviceKey] of [
 ] as const) {
   app.post(routePath, async (req, res) => {
     try {
-      const { tempUrl } = req.body;
-      if (!tempUrl) {
+      const { tempUrl, searchImageDataUrl } = req.body;
+      if (!tempUrl && !searchImageDataUrl) {
         return res.status(400).json({ error: "Missing tempUrl param" });
       }
-      const payload = await fetchIqdbShared(tempUrl);
+      const payload = await fetchIqdbShared(tempUrl || "", searchImageDataUrl);
       if (!payload.success) {
         return res.json(payload);
       }
@@ -596,68 +826,90 @@ for (const [routePath, serviceKey] of [
   });
 }
 
-// Proxy route for Danbooru automatic search matching
+// Proxy route for Danbooru automatic search matching (with IQDB fallback when Danbooru is Cloudflare-blocked)
 app.post("/api/search-danbooru", async (req, res) => {
   try {
-    const { tempUrl } = req.body;
-    if (!tempUrl) {
+    const { tempUrl, searchImageDataUrl } = req.body;
+    if (!tempUrl && !searchImageDataUrl) {
       return res.status(400).json({ error: "Missing tempUrl param" });
     }
-    const targetUrl = `https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(tempUrl)}`;
-    const result = await fetch(targetUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-      }
-    });
 
-    const html = await result.text();
-    if (result.status === 403 || html.includes("Just a moment...") || html.includes("Cloudflare") || html.includes("cloudflare")) {
-       return res.json({ success: false, error: "cloudflare_block" });
-    }
-    if (result.status === 429 || html.includes("rate limit") || html.includes("3 searches every 30 seconds")) {
-       return res.json({ success: false, error: "rate_limit" });
-    }
-    if (!result.ok) {
-      throw new Error(`Danbooru returned status code ${result.status}`);
+    let directBlockedOrFailed = false;
+    if (tempUrl && !isLocalhostUrl(tempUrl)) {
+      try {
+        const targetUrl = `https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(tempUrl)}`;
+        const result = await fetch(targetUrl, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+          },
+          signal: AbortSignal.timeout(15000)
+        });
+
+        const html = await result.text();
+        if (result.status === 403 || html.includes("Just a moment...") || html.includes("Cloudflare") || html.includes("cloudflare")) {
+          directBlockedOrFailed = true;
+        } else if (result.status === 429 || html.includes("rate limit")) {
+          directBlockedOrFailed = true;
+        } else if (!result.ok) {
+          directBlockedOrFailed = true;
+        } else {
+          const formattedResults: any[] = [];
+          const blockRegex = /<article.*?class="(?=[^>]*\bpost-preview\b)[^>]+">([\s\S]*?)<\/article>/gs;
+          let match;
+          while ((match = blockRegex.exec(html)) !== null) {
+            const articleHtml = match[1];
+            const linkMatch = articleHtml.match(/<a class="(?=[^>]*\bpost-preview-link\b)[^>]+" href="([^"]+)"/);
+            const imgMatch = articleHtml.match(/<img.*?src="([^"]+)"/);
+
+            let width = 0, height = 0, similarity = 85;
+            const resMatch = articleHtml.match(/(\d+)x(\d+)/);
+            if (resMatch) {
+              width = parseInt(resMatch[1], 10);
+              height = parseInt(resMatch[2], 10);
+            }
+            const simMatch = articleHtml.match(/([\d.]+)%\s*similar/i);
+            if (simMatch) {
+              similarity = parseFloat(simMatch[1]);
+            }
+
+            if (linkMatch && imgMatch) {
+              let href = linkMatch[1];
+              let src = imgMatch[1];
+              if (href.startsWith("/")) href = "https://danbooru.donmai.us" + href;
+              formattedResults.push({
+                candidateUrl: href,
+                sourcePageUrl: href,
+                thumbnailUrl: src,
+                title: "Danbooru Artwork",
+                similarity,
+                width,
+                height,
+                trustedMatch: similarity >= 70,
+                resolutionText: width && height ? `${width}x${height}` : ""
+              });
+            }
+          }
+          return res.json({ success: true, results: formattedResults });
+        }
+      } catch {
+        directBlockedOrFailed = true;
+      }
+    } else {
+      directBlockedOrFailed = true;
     }
 
-    const formattedResults: any[] = [];
-    const blockRegex = /<article.*?class="(?=[^>]*\bpost-preview\b)[^>]+">([\s\S]*?)<\/article>/gs;
-    let match;
-    while ((match = blockRegex.exec(html)) !== null) {
-      const articleHtml = match[1];
-      const linkMatch = articleHtml.match(/<a class="(?=[^>]*\bpost-preview-link\b)[^>]+" href="([^"]+)"/);
-      const imgMatch = articleHtml.match(/<img.*?src="([^"]+)"/);
-      
-      let width = 0, height = 0, similarity = 85;
-      const resMatch = articleHtml.match(/(\d+)x(\d+)/);
-      if (resMatch) {
-         width = parseInt(resMatch[1], 10);
-         height = parseInt(resMatch[2], 10);
-      }
-      const simMatch = articleHtml.match(/([\d.]+)%\s*similar/i);
-      if (simMatch) {
-         similarity = parseFloat(simMatch[1]);
-      }
-
-      if (linkMatch && imgMatch) {
-        let href = linkMatch[1];
-        let src = imgMatch[1];
-        if (href.startsWith("/")) href = "https://danbooru.donmai.us" + href;
-        formattedResults.push({
-          candidateUrl: href,
-          sourcePageUrl: href,
-          thumbnailUrl: src,
-          title: "Danbooru Artwork",
-          similarity,
-          width,
-          height,
-          resolutionText: width && height ? `${width}x${height}` : ""
+    if (directBlockedOrFailed) {
+      const iqdbPayload = await fetchIqdbShared(tempUrl || "", searchImageDataUrl);
+      if (iqdbPayload.success) {
+        return res.json({
+          success: true,
+          results: iqdbPayload.results.filter(item => item.service === "danbooru")
         });
       }
+      return res.json({ success: false, error: iqdbPayload.error || "cloudflare_block", results: [] });
     }
 
-    res.json({ success: true, results: formattedResults });
+    res.json({ success: false, error: "cloudflare_block", results: [] });
   } catch (error: any) {
     res.json({ success: false, results: [], error: error.message });
   }
@@ -674,7 +926,8 @@ app.post("/api/search-ascii2d", async (req, res) => {
     const result = await fetch(targetUrl, {
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-      }
+      },
+      signal: AbortSignal.timeout(20000)
     });
 
     const html = await result.text();
@@ -689,13 +942,15 @@ app.post("/api/search-ascii2d", async (req, res) => {
     }
 
     const formattedResults: any[] = [];
-    const blockRegex = /<div class="row item-box">([\s\S]*?)<\/div>\s*<\/div>/g;
-    let blockMatch;
-    while ((blockMatch = blockRegex.exec(html)) !== null) {
-      const blockContent = blockMatch[1];
+    const blocks = html.split(/<div[^>]*class=["'][^"']*\bitem-box\b[^"']*["'][^>]*>/i).slice(1);
+    for (const blockContent of blocks) {
       const imgM = blockContent.match(/<img[^>]+src="([^"]+)"/);
-      const linkM = blockContent.match(/<a[^>]+href="([^"]+)"/);
-      
+      // Prefer external artwork URL (Pixiv, Twitter/X, Booru, etc.) over internal ascii2d links
+      const allLinks = [...blockContent.matchAll(/<a[^>]+href="(https?:\/\/[^"]+)"/g)].map(m => m[1]);
+      const externalLink = allLinks.find(u => !u.includes("ascii2d.net"));
+      const fallbackLink = blockContent.match(/<a[^>]+href="([^"]+)"/)?.[1] || "";
+      const rawHref = externalLink || fallbackLink;
+
       let width = 0, height = 0, sizeText = "";
       const resMatch = blockContent.match(/\b(\d+)\s*[x×]\s*(\d+)\b(?:[\s\S]{0,40}?((?:JPEG|JPG|PNG|GIF|WEBP|BMP)?\s*[\d,.]+\s*(?:Bytes?|Ki?B|Mi?B|Gi?B)))?/i);
       if (resMatch) {
@@ -705,10 +960,11 @@ app.post("/api/search-ascii2d", async (req, res) => {
       }
       const fileSizeBytes = parseFileSizeToBytes(sizeText) ?? parseFileSizeToBytes(blockContent);
 
-      if (imgM && linkM) {
+      if (imgM && rawHref) {
         let src = imgM[1];
-        let href = linkM[1];
+        let href = rawHref;
         if (src.startsWith("/")) src = "https://ascii2d.net" + src;
+        if (href.startsWith("/")) href = "https://ascii2d.net" + href;
         formattedResults.push({
           candidateUrl: href,
           sourcePageUrl: href,

@@ -15,6 +15,7 @@ export interface PublicImagePayload {
   height: number;
   fileSize: number;
   publicUrl: string;
+  searchImageDataUrl?: string;
   expiresAt: string;
 }
 
@@ -29,6 +30,7 @@ export interface CandidateImage {
   similarity?: number;
   title?: string;
   rawScore?: number;
+  trustedMatch?: boolean;
 }
 
 export interface AdapterSearchResult {
@@ -66,13 +68,14 @@ async function postBackendSearchAdapter(options: {
   searchPageUrl: string;
   capability: AdapterCapability;
   publicUrl: string;
+  searchImageDataUrl?: string;
 }): Promise<AdapterSearchResult> {
-  const { engine, endpoint, searchPageUrl, capability, publicUrl } = options;
+  const { engine, endpoint, searchPageUrl, capability, publicUrl, searchImageDataUrl } = options;
   try {
     const res = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tempUrl: publicUrl })
+      body: JSON.stringify({ tempUrl: publicUrl, searchImageDataUrl })
     });
     if (res.ok) {
       const data = await res.json();
@@ -91,7 +94,8 @@ async function postBackendSearchAdapter(options: {
             width: r.width,
             height: r.height,
             resolutionText: r.resolutionText,
-            fileSizeBytes: r.fileSizeBytes
+            fileSizeBytes: r.fileSizeBytes,
+            trustedMatch: Boolean(r.trustedMatch)
           }))
         };
       } else if (data.error === "service_down") {
@@ -126,7 +130,8 @@ export class TinEyeAdapter extends SearchAdapter {
       endpoint: "/api/search-tineye",
       searchPageUrl: `https://tineye.com/search?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
-      publicUrl: payload.publicUrl
+      publicUrl: payload.publicUrl,
+      searchImageDataUrl: payload.searchImageDataUrl
     });
   }
 }
@@ -160,7 +165,8 @@ export class KonachanAdapter extends SearchAdapter {
       endpoint: "/api/search-konachan",
       searchPageUrl: `https://konachan.com/post/similar?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
-      publicUrl: payload.publicUrl
+      publicUrl: payload.publicUrl,
+      searchImageDataUrl: payload.searchImageDataUrl
     });
   }
 }
@@ -177,7 +183,8 @@ export class YandereAdapter extends SearchAdapter {
       endpoint: "/api/search-yandere",
       searchPageUrl: `https://yande.re/post/similar?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
-      publicUrl: payload.publicUrl
+      publicUrl: payload.publicUrl,
+      searchImageDataUrl: payload.searchImageDataUrl
     });
   }
 }
@@ -228,7 +235,8 @@ export class DanbooruAdapter extends SearchAdapter {
       endpoint: "/api/search-danbooru",
       searchPageUrl: `https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
-      publicUrl: payload.publicUrl
+      publicUrl: payload.publicUrl,
+      searchImageDataUrl: payload.searchImageDataUrl
     });
   }
 }
@@ -245,7 +253,8 @@ export class IQDBAdapter extends SearchAdapter {
       endpoint: "/api/search-iqdb",
       searchPageUrl: `https://iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
-      publicUrl: payload.publicUrl
+      publicUrl: payload.publicUrl,
+      searchImageDataUrl: payload.searchImageDataUrl
     });
   }
 }
@@ -262,7 +271,8 @@ export class GelbooruAdapter extends SearchAdapter {
       endpoint: "/api/search-gelbooru",
       searchPageUrl: `https://gelbooru.iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
-      publicUrl: payload.publicUrl
+      publicUrl: payload.publicUrl,
+      searchImageDataUrl: payload.searchImageDataUrl
     });
   }
 }
@@ -279,7 +289,8 @@ export class SankakuAdapter extends SearchAdapter {
       endpoint: "/api/search-sankaku",
       searchPageUrl: `https://sankaku.iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
-      publicUrl: payload.publicUrl
+      publicUrl: payload.publicUrl,
+      searchImageDataUrl: payload.searchImageDataUrl
     });
   }
 }
@@ -296,7 +307,8 @@ export class EShuushuuAdapter extends SearchAdapter {
       endpoint: "/api/search-eshuushuu",
       searchPageUrl: `https://e-shuushuu.iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
-      publicUrl: payload.publicUrl
+      publicUrl: payload.publicUrl,
+      searchImageDataUrl: payload.searchImageDataUrl
     });
   }
 }
@@ -313,7 +325,8 @@ export class ZerochanAdapter extends SearchAdapter {
       endpoint: "/api/search-zerochan",
       searchPageUrl: `https://zerochan.iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
-      publicUrl: payload.publicUrl
+      publicUrl: payload.publicUrl,
+      searchImageDataUrl: payload.searchImageDataUrl
     });
   }
 }
@@ -330,7 +343,8 @@ export class AnimePicturesAdapter extends SearchAdapter {
       endpoint: "/api/search-animepictures",
       searchPageUrl: `https://anime-pictures.iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
-      publicUrl: payload.publicUrl
+      publicUrl: payload.publicUrl,
+      searchImageDataUrl: payload.searchImageDataUrl
     });
   }
 }

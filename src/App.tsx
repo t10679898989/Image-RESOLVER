@@ -277,6 +277,25 @@ export default function App() {
         searchProgress: 10
       });
 
+      // Generate a lightweight JPEG copy for direct upload fallback (solves WebP/size/crawler limits on IQDB & TinEye)
+      let searchImageDataUrl: string | undefined;
+      try {
+        const maxDim = 1280;
+        const scale = Math.min(1, maxDim / Math.max(width || 1, height || 1));
+        const targetW = Math.max(1, Math.round(width * scale));
+        const targetH = Math.max(1, Math.round(height * scale));
+        const offCanvas = document.createElement("canvas");
+        offCanvas.width = targetW;
+        offCanvas.height = targetH;
+        const ctx = offCanvas.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(htmlImg, 0, 0, targetW, targetH);
+          searchImageDataUrl = offCanvas.toDataURL("image/jpeg", 0.88);
+        }
+      } catch {
+        searchImageDataUrl = undefined;
+      }
+
       // 3. Initiate Automated Multi-Engine Reverse Search via Adapters
       let searchResults: SearchResult[] = [];
       const payload: PublicImagePayload = {
@@ -289,6 +308,7 @@ export default function App() {
         height,
         fileSize: currentImage.size,
         publicUrl: tempUrl,
+        searchImageDataUrl,
         expiresAt: expireAt.toString(),
       };
 
@@ -345,7 +365,8 @@ export default function App() {
               isSimilar: ar.similarity ? ar.similarity > 0.4 : true,
               platform: adapterResult.engine,
               isManualLink: false,
-              adapterMode: adapterResult.capability.mode
+              adapterMode: adapterResult.capability.mode,
+              trustedMatch: ar.trustedMatch
             }));
             searchResults = [...searchResults, ...mappedResults];
           }
@@ -369,8 +390,8 @@ export default function App() {
         const res = searchResults[k];
         if ((res.foundImageUrl || res.url) && !res.isManualLink) {
              let isSame = false;
-             // Rely purely on the web parsed similarity and engine trust to establish isSameImage
-             if (res.score && res.score >= 80) isSame = true;
+             // Rely on trusted primary matches (e.g. TinEye / IQDB Best Match) or >= 80% similarity
+             if (res.trustedMatch || (res.score && res.score >= 80)) isSame = true;
              else if (!res.score && res.width && res.height) isSame = true; // lenient fallback for engines without explicit similarity
 
              verifiedResults.push({
@@ -1304,11 +1325,20 @@ export default function App() {
                                   📦 同尺寸更大檔案 ({formatFileSize(img.selectedMatchSizeBytes)})
                                 </span>
                               )}
-                              {img.status === "completed" && img.matchTier === "already_highest" && (
-                                <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-700/50 text-slate-400 border border-white/10">
-                                  ✓ 已是最高解析度
-                                </span>
-                              )}
+                              {img.status === "completed" && img.matchTier === "already_highest" && (() => {
+                                const unverifiedCount = img.searchResults.filter(
+                                  r => r.isBlocked || r.isServiceDown || (r.isManualLink && r.engine !== "google")
+                                ).length;
+                                return unverifiedCount > 0 ? (
+                                  <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
+                                    ✓ 已搜引擎無更大圖 (另 {unverifiedCount} 個受阻/需手動)
+                                  </span>
+                                ) : (
+                                  <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-700/50 text-slate-400 border border-white/10">
+                                    ✓ 已是最高解析度
+                                  </span>
+                                );
+                              })()}
                               {img.searchResults.length > 0 && (
                                 <span className="text-[9px] font-medium px-1 rounded bg-indigo-950 text-indigo-400">
                                   {img.searchResults.filter(r => r.isSameImage).length} 個相同原圖
@@ -1548,11 +1578,21 @@ export default function App() {
                         <span className="text-[14px]">📦</span> <span>同尺寸但檔案較大</span>
                       </div>
                     )}
-                    {selectedImage.status === "completed" && selectedImage.matchTier === "already_highest" && (
-                      <div className="flex items-center gap-1.5 text-xs text-slate-300 font-bold bg-slate-700/40 px-2.5 py-1 rounded-md border border-white/10 ml-3 shadow-sm tracking-wide">
-                        <span>✓</span> <span>此圖已是最高解析度</span>
-                      </div>
-                    )}
+                    {selectedImage.status === "completed" && selectedImage.matchTier === "already_highest" && (() => {
+                      const unverifiedCount = selectedImage.searchResults.filter(
+                        r => r.isBlocked || r.isServiceDown || (r.isManualLink && r.engine !== "google")
+                      ).length;
+                      return (
+                        <div className={`flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded-md border ml-3 shadow-sm tracking-wide ${
+                          unverifiedCount > 0
+                            ? "text-amber-300 bg-amber-500/10 border-amber-500/20"
+                            : "text-slate-300 bg-slate-700/40 border-white/10"
+                        }`}>
+                          <span>{unverifiedCount > 0 ? "⚠" : "✓"}</span>
+                          <span>{unverifiedCount > 0 ? "已搜引擎無更大圖（部分受阻）" : "此圖已是最高解析度"}</span>
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div></div>
                 </div>
@@ -1650,19 +1690,46 @@ export default function App() {
                       )}
 
                       {/* ALREADY HIGHEST RESOLUTION INFO BANNER */}
-                      {selectedImage.status === "completed" && selectedImage.matchTier === "already_highest" && (
-                        <div className="p-3.5 rounded-xl bg-slate-900/70 border border-white/10 flex items-center justify-between gap-4">
-                          <div>
-                            <div className="text-xs font-bold text-slate-200 flex items-center gap-2">
-                              <CheckCircle className="w-4 h-4 text-teal-400" />
-                              <span>此圖已是最高解析度</span>
+                      {selectedImage.status === "completed" && selectedImage.matchTier === "already_highest" && (() => {
+                        const unverifiedEngines = selectedImage.searchResults.filter(
+                          r => r.isBlocked || r.isServiceDown || (r.isManualLink && r.engine !== "google")
+                        );
+                        const unverifiedNames = unverifiedEngines.map(r => r.engine === "yandere" ? "yande.re" : r.engine).join("、");
+                        return (
+                          <div className={`p-3.5 rounded-xl border flex items-center justify-between gap-4 ${
+                            unverifiedEngines.length > 0
+                              ? "bg-amber-950/20 border-amber-500/25"
+                              : "bg-slate-900/70 border-white/10"
+                          }`}>
+                            <div>
+                              <div className="text-xs font-bold text-slate-200 flex items-center gap-2">
+                                {unverifiedEngines.length > 0 ? (
+                                  <>
+                                    <AlertTriangle className="w-4 h-4 text-amber-400" />
+                                    <span>已成功連線引擎未發現更大圖（另有 {unverifiedEngines.length} 個引擎受阻或需手動）</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <CheckCircle className="w-4 h-4 text-teal-400" />
+                                    <span>此圖已是最高解析度</span>
+                                  </>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                                {unverifiedEngines.length > 0 ? (
+                                  <>
+                                    已完成比對的引擎中未找到高於 <strong className="text-slate-300">{selectedImage.width}×{selectedImage.height}</strong> 或大於 <strong className="text-slate-300">{formatFileSize(selectedImage.size)}</strong> 的檔案；但 <strong className="text-amber-300">{unverifiedNames}</strong> 因 Cloudflare 防護或連線限制未能自動抓取，建議仍可點擊右上方「一鍵開啟所有搜圖平台」手動確認。
+                                  </>
+                                ) : (
+                                  <>
+                                    目前搜尋結果中沒有解析度高於 <strong className="text-slate-300">{selectedImage.width}×{selectedImage.height}</strong> 的原圖，也無同尺寸但檔案大於 <strong className="text-slate-300">{formatFileSize(selectedImage.size)}</strong> 的版本，已自動排到佇列最下方並從批次開啟清單中排除。
+                                  </>
+                                )}
+                              </p>
                             </div>
-                            <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                              目前搜尋結果中沒有解析度高於 <strong className="text-slate-300">{selectedImage.width}×{selectedImage.height}</strong> 的原圖，也無同尺寸但檔案大於 <strong className="text-slate-300">{formatFileSize(selectedImage.size)}</strong> 的版本，已自動排到佇列最下方並從批次開啟清單中排除。
-                            </p>
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-1">
                         {selectedImage.searchResults.map((res, i) => {
