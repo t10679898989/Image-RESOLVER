@@ -742,12 +742,7 @@ export default function App() {
       { name: "Konachan", link: `https://konachan.com/post/similar?url=${encodeURIComponent(url)}` },
       { name: "yande.re", link: `https://yande.re/post/similar?url=${encodeURIComponent(url)}` },
       { name: "SauceNAO", link: `https://saucenao.com/search.php?url=${encodeURIComponent(url)}` },
-      { name: "Pixiv (SauceNAO)", link: `https://saucenao.com/search.php?db=5&url=${encodeURIComponent(url)}` },
-      { name: "Danbooru", link: `https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(url)}` },
       { name: "iqdb", link: `https://iqdb.org/?url=${encodeURIComponent(url)}` },
-      { name: "Gelbooru", link: `https://gelbooru.iqdb.org/?url=${encodeURIComponent(url)}` },
-      { name: "Sankaku", link: `https://sankaku.iqdb.org/?url=${encodeURIComponent(url)}` },
-      { name: "e-shuushuu", link: `https://e-shuushuu.iqdb.org/?url=${encodeURIComponent(url)}` },
       { name: "Zerochan", link: `https://zerochan.iqdb.org/?url=${encodeURIComponent(url)}` },
       { name: "Anime-Pictures", link: `https://anime-pictures.iqdb.org/?url=${encodeURIComponent(url)}` },
       { name: "Google Lens", link: `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(url)}` }
@@ -1327,7 +1322,7 @@ export default function App() {
                               )}
                               {img.status === "completed" && img.matchTier === "already_highest" && (() => {
                                 const unverifiedCount = img.searchResults.filter(
-                                  r => r.isBlocked || r.isServiceDown || (r.isManualLink && r.engine !== "google")
+                                  r => r.isBlocked || r.isServiceDown || r.isManualLink
                                 ).length;
                                 return unverifiedCount > 0 ? (
                                   <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
@@ -1580,7 +1575,7 @@ export default function App() {
                     )}
                     {selectedImage.status === "completed" && selectedImage.matchTier === "already_highest" && (() => {
                       const unverifiedCount = selectedImage.searchResults.filter(
-                        r => r.isBlocked || r.isServiceDown || (r.isManualLink && r.engine !== "google")
+                        r => r.isBlocked || r.isServiceDown || r.isManualLink
                       ).length;
                       return (
                         <div className={`flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded-md border ml-3 shadow-sm tracking-wide ${
@@ -1619,7 +1614,7 @@ export default function App() {
                       </div>
                       <p className="text-xs text-slate-300 font-medium animate-pulse">正在透過多引擎逆向檢星，鎖定最高畫質代碼...</p>
                       <p className="text-[10px] text-slate-500 mt-2 leading-relaxed">
-                        目前搜尋順序（檔案大小與尺寸優先 ⮕ 相似度）：TinEye ⮕ Ascii2d ⮕ Konachan ⮕ yande.re ⮕ SauceNAO ⮕ Pixiv ⮕ Danbooru ⮕ iqdb ⮕ Gelbooru ⮕ Sankaku ⮕ e-shuushuu ⮕ Zerochan ⮕ Anime-Pictures ⮕ Google
+                        目前搜尋順序（檔案大小與尺寸優先 ⮕ 相似度）：TinEye ⮕ Ascii2d ⮕ Konachan ⮕ yande.re ⮕ SauceNAO ⮕ iqdb ⮕ Zerochan ⮕ Anime-Pictures
                       </p>
                     </div>
                   ) : selectedImage.searchResults.length === 0 ? (
@@ -1692,7 +1687,7 @@ export default function App() {
                       {/* ALREADY HIGHEST RESOLUTION INFO BANNER */}
                       {selectedImage.status === "completed" && selectedImage.matchTier === "already_highest" && (() => {
                         const unverifiedEngines = selectedImage.searchResults.filter(
-                          r => r.isBlocked || r.isServiceDown || (r.isManualLink && r.engine !== "google")
+                          r => r.isBlocked || r.isServiceDown || r.isManualLink
                         );
                         const unverifiedNames = unverifiedEngines.map(r => r.engine === "yandere" ? "yande.re" : r.engine).join("、");
                         return (
@@ -1793,15 +1788,9 @@ export default function App() {
                                     res.engine.toLowerCase() === 'konachan' ? 'bg-orange-500/10 text-orange-400 border-orange-500/30' :
                                     res.engine.toLowerCase() === 'yandere' ? 'bg-rose-500/10 text-rose-400 border-rose-500/30' :
                                     res.engine.toLowerCase() === 'saucenao' ? 'bg-amber-500/10 text-amber-500 border-amber-500/30' :
-                                    res.engine.toLowerCase() === 'pixiv' ? 'bg-sky-500/10 text-sky-400 border-sky-500/30' :
-                                    res.engine.toLowerCase() === 'danbooru' ? 'bg-[#3e5dfd]/10 text-[#607dff] border-[#3e5dfd]/30' :
                                     res.engine.toLowerCase() === 'iqdb' ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/30' :
-                                    res.engine.toLowerCase() === 'gelbooru' ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30' :
-                                    res.engine.toLowerCase() === 'sankaku' ? 'bg-purple-500/10 text-purple-400 border-purple-500/30' :
-                                    res.engine.toLowerCase() === 'e-shuushuu' ? 'bg-lime-500/10 text-lime-400 border-lime-500/30' :
                                     res.engine.toLowerCase() === 'zerochan' ? 'bg-teal-500/10 text-teal-400 border-teal-500/30' :
                                     res.engine.toLowerCase() === 'anime-pictures' ? 'bg-violet-500/10 text-violet-400 border-violet-500/30' :
-                                    res.engine.toLowerCase() === 'google' ? 'bg-red-500/10 text-red-500 border-red-500/30' :
                                     'bg-slate-500/10 text-slate-400 border-slate-500/30'
                                   }`}>
                                     {res.engine === 'yandere' ? 'yande.re' : res.engine}
@@ -1909,52 +1898,12 @@ export default function App() {
                         SauceNAO
                       </a>
                       <a
-                        href={`https://saucenao.com/search.php?db=5&url=${encodeURIComponent(selectedImage.tempUrl)}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-xs bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 hover:text-sky-300 border border-sky-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
-                      >
-                        Pixiv
-                      </a>
-                      <a
-                        href={`https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(selectedImage.tempUrl)}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-xs bg-[#3e5dfd]/10 hover:bg-[#3e5dfd]/20 text-[#607dff] hover:text-[#839aff] border border-[#3e5dfd]/30 px-3 py-1.5 rounded-lg font-bold transition-all"
-                      >
-                        Danbooru
-                      </a>
-                      <a
                         href={`https://iqdb.org/?url=${encodeURIComponent(selectedImage.tempUrl)}`}
                         target="_blank"
                         rel="noreferrer"
                         className="text-xs bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-500 hover:text-emerald-400 border border-emerald-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
                       >
                         iqdb
-                      </a>
-                      <a
-                        href={`https://gelbooru.iqdb.org/?url=${encodeURIComponent(selectedImage.tempUrl)}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-xs bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 hover:text-cyan-300 border border-cyan-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
-                      >
-                        Gelbooru
-                      </a>
-                      <a
-                        href={`https://sankaku.iqdb.org/?url=${encodeURIComponent(selectedImage.tempUrl)}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-xs bg-purple-500/10 hover:bg-purple-500/20 text-purple-400 hover:text-purple-300 border border-purple-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
-                      >
-                        Sankaku
-                      </a>
-                      <a
-                        href={`https://e-shuushuu.iqdb.org/?url=${encodeURIComponent(selectedImage.tempUrl)}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-xs bg-lime-500/10 hover:bg-lime-500/20 text-lime-400 hover:text-lime-300 border border-lime-500/30 px-3 py-1.5 rounded-lg font-bold transition-all"
-                      >
-                        e-shuushuu
                       </a>
                       <a
                         href={`https://zerochan.iqdb.org/?url=${encodeURIComponent(selectedImage.tempUrl)}`}

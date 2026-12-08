@@ -20,7 +20,7 @@ export interface PublicImagePayload {
 }
 
 export interface CandidateImage {
-  candidateUrl: string; // The URL to view the specific result (e.g. Pixiv / Booru post)
+  candidateUrl: string; // The URL to view the specific result
   sourcePageUrl: string; // Same as above, or the gallery page
   thumbnailUrl?: string; // Direct image URL of the candidate
   width?: number;
@@ -40,15 +40,9 @@ export interface AdapterSearchResult {
     | "konachan"
     | "yandere"
     | "saucenao"
-    | "pixiv"
-    | "danbooru"
     | "iqdb"
-    | "gelbooru"
-    | "sankaku"
-    | "e-shuushuu"
     | "zerochan"
     | "anime-pictures"
-    | "google"
     | "manual";
   capability: AdapterCapability;
   status: "completed_with_candidates" | "manual_required" | "failed" | "unsupported" | "service_down" | "blocked";
@@ -206,41 +200,6 @@ export class SauceNAOAdapter extends SearchAdapter {
   }
 }
 
-export class PixivAdapter extends SearchAdapter {
-  readonly engineName = "pixiv";
-  readonly capability: AdapterCapability = {
-    mode: "automatic_api",
-    limitation: "Automated Pixiv artwork matching via SauceNAO Pixiv DB (db=5).",
-  };
-  search(payload: PublicImagePayload): Promise<AdapterSearchResult> {
-    return postBackendSearchAdapter({
-      engine: this.engineName,
-      endpoint: "/api/search-pixiv",
-      searchPageUrl: `https://saucenao.com/search.php?db=5&url=${encodeURIComponent(payload.publicUrl)}`,
-      capability: this.capability,
-      publicUrl: payload.publicUrl
-    });
-  }
-}
-
-export class DanbooruAdapter extends SearchAdapter {
-  readonly engineName = "danbooru";
-  readonly capability: AdapterCapability = {
-    mode: "automatic_api",
-    limitation: "Automated similarity & dimension matching via Danbooru IQDB.",
-  };
-  search(payload: PublicImagePayload): Promise<AdapterSearchResult> {
-    return postBackendSearchAdapter({
-      engine: this.engineName,
-      endpoint: "/api/search-danbooru",
-      searchPageUrl: `https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(payload.publicUrl)}`,
-      capability: this.capability,
-      publicUrl: payload.publicUrl,
-      searchImageDataUrl: payload.searchImageDataUrl
-    });
-  }
-}
-
 export class IQDBAdapter extends SearchAdapter {
   readonly engineName = "iqdb";
   readonly capability: AdapterCapability = {
@@ -252,60 +211,6 @@ export class IQDBAdapter extends SearchAdapter {
       engine: this.engineName,
       endpoint: "/api/search-iqdb",
       searchPageUrl: `https://iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
-      capability: this.capability,
-      publicUrl: payload.publicUrl,
-      searchImageDataUrl: payload.searchImageDataUrl
-    });
-  }
-}
-
-export class GelbooruAdapter extends SearchAdapter {
-  readonly engineName = "gelbooru";
-  readonly capability: AdapterCapability = {
-    mode: "automatic_api",
-    limitation: "Automated Gelbooru similarity & dimension matching via IQDB.",
-  };
-  search(payload: PublicImagePayload): Promise<AdapterSearchResult> {
-    return postBackendSearchAdapter({
-      engine: this.engineName,
-      endpoint: "/api/search-gelbooru",
-      searchPageUrl: `https://gelbooru.iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
-      capability: this.capability,
-      publicUrl: payload.publicUrl,
-      searchImageDataUrl: payload.searchImageDataUrl
-    });
-  }
-}
-
-export class SankakuAdapter extends SearchAdapter {
-  readonly engineName = "sankaku";
-  readonly capability: AdapterCapability = {
-    mode: "automatic_api",
-    limitation: "Automated Sankaku Channel similarity & dimension matching via IQDB.",
-  };
-  search(payload: PublicImagePayload): Promise<AdapterSearchResult> {
-    return postBackendSearchAdapter({
-      engine: this.engineName,
-      endpoint: "/api/search-sankaku",
-      searchPageUrl: `https://sankaku.iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
-      capability: this.capability,
-      publicUrl: payload.publicUrl,
-      searchImageDataUrl: payload.searchImageDataUrl
-    });
-  }
-}
-
-export class EShuushuuAdapter extends SearchAdapter {
-  readonly engineName = "e-shuushuu";
-  readonly capability: AdapterCapability = {
-    mode: "automatic_api",
-    limitation: "Automated e-shuushuu similarity & dimension matching via IQDB.",
-  };
-  search(payload: PublicImagePayload): Promise<AdapterSearchResult> {
-    return postBackendSearchAdapter({
-      engine: this.engineName,
-      endpoint: "/api/search-eshuushuu",
-      searchPageUrl: `https://e-shuushuu.iqdb.org/?url=${encodeURIComponent(payload.publicUrl)}`,
       capability: this.capability,
       publicUrl: payload.publicUrl,
       searchImageDataUrl: payload.searchImageDataUrl
@@ -349,24 +254,6 @@ export class AnimePicturesAdapter extends SearchAdapter {
   }
 }
 
-export class GoogleLensAdapter extends SearchAdapter {
-  readonly engineName = "google";
-  readonly capability: AdapterCapability = {
-    mode: "manual_open_tabs",
-    limitation: "API requires complex browser automation or paid GCP Vision API. Currently limited to manual tabs.",
-  };
-  async search(payload: PublicImagePayload): Promise<AdapterSearchResult> {
-    const url = `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(payload.publicUrl)}`;
-    return {
-      engine: this.engineName,
-      capability: this.capability,
-      status: "manual_required",
-      searchPageUrl: url,
-      candidates: []
-    };
-  }
-}
-
 export const ALL_ADAPTERS: SearchAdapter[] = [
   // Group 1: Parse both file size and dimensions
   new TinEyeAdapter(),
@@ -375,14 +262,7 @@ export const ALL_ADAPTERS: SearchAdapter[] = [
   new YandereAdapter(),
   // Group 2: Parse similarity and dimensions
   new SauceNAOAdapter(),
-  new PixivAdapter(),
-  new DanbooruAdapter(),
   new IQDBAdapter(),
-  new GelbooruAdapter(),
-  new SankakuAdapter(),
-  new EShuushuuAdapter(),
   new ZerochanAdapter(),
-  new AnimePicturesAdapter(),
-  // Group 3: Manual tab fallback
-  new GoogleLensAdapter()
+  new AnimePicturesAdapter()
 ];

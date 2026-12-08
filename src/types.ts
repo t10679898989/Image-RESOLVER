@@ -10,7 +10,7 @@ export interface SearchResult {
   score?: number; // matching metric or similarity score
   isSameImage: boolean; // Same content, potentially higher resolution
   isSimilar: boolean;  // Similar but different (color, composition, etc.)
-  platform?: string; // Pixiv, Danbooru, Konachan, etc.
+  platform?: string; // Konachan, Zerochan, etc.
   isManualLink?: boolean;
   adapterMode?: string;
   isServiceDown?: boolean;

@@ -432,7 +432,7 @@ app.post("/api/search-yandere", async (req, res) => {
   }
 });
 
-async function searchSauceNaoByDb(tempUrl: string, db: number, defaultTitle: string, pixivOnly = false) {
+async function searchSauceNaoByDb(tempUrl: string, db: number, defaultTitle: string) {
   const targetUrl = `https://saucenao.com/search.php?db=${db}&url=${encodeURIComponent(tempUrl)}`;
   const result = await fetch(targetUrl, {
     headers: {
@@ -487,10 +487,6 @@ async function searchSauceNaoByDb(tempUrl: string, db: number, defaultTitle: str
       candidateUrl = `https://saucenao.com/search.php?db=${db}&url=${encodeURIComponent(tempUrl)}`;
     }
 
-    if (pixivOnly && !candidateUrl.includes("pixiv.net") && !block.toLowerCase().includes("pixiv")) {
-      continue;
-    }
-
     let width = 0, height = 0;
     const resMatch = block.match(/(\d+)\s*[xX×]\s*(\d+)/);
     if (resMatch) {
@@ -520,20 +516,7 @@ app.post("/api/search-saucenao", async (req, res) => {
     if (!tempUrl) {
       return res.status(400).json({ error: "Missing tempUrl param" });
     }
-    res.json(await searchSauceNaoByDb(tempUrl, 999, "SauceNAO Match", false));
-  } catch (error: any) {
-    res.json({ success: false, results: [], error: error.message });
-  }
-});
-
-// Proxy route for Pixiv automatic search matching via SauceNAO Pixiv DB (db=5)
-app.post("/api/search-pixiv", async (req, res) => {
-  try {
-    const { tempUrl } = req.body;
-    if (!tempUrl) {
-      return res.status(400).json({ error: "Missing tempUrl param" });
-    }
-    res.json(await searchSauceNaoByDb(tempUrl, 5, "Pixiv Artwork Match", true));
+    res.json(await searchSauceNaoByDb(tempUrl, 999, "SauceNAO Match"));
   } catch (error: any) {
     res.json({ success: false, results: [], error: error.message });
   }
@@ -562,12 +545,8 @@ const iqdbInFlight = new Map<string, Promise<{ success: boolean; error?: string;
 
 function detectIqdbService(url: string): string {
   const lower = url.toLowerCase();
-  if (lower.includes("gelbooru.com")) return "gelbooru";
-  if (lower.includes("sankakucomplex.com")) return "sankaku";
-  if (lower.includes("e-shuushuu.net")) return "e-shuushuu";
   if (lower.includes("zerochan.net")) return "zerochan";
   if (lower.includes("anime-pictures.net")) return "anime-pictures";
-  if (lower.includes("danbooru.donmai.us")) return "danbooru";
   if (lower.includes("konachan.com") || lower.includes("konachan.net")) return "konachan";
   if (lower.includes("yande.re")) return "yandere";
   return "iqdb";
@@ -575,15 +554,11 @@ function detectIqdbService(url: string): string {
 
 function getIqdbTitleForService(service: string): string {
   switch (service) {
-    case "gelbooru": return "Gelbooru Source File";
-    case "sankaku": return "Sankaku Channel Match";
-    case "e-shuushuu": return "e-shuushuu Match";
     case "zerochan": return "Zerochan Match";
     case "anime-pictures": return "Anime-Pictures Match";
-    case "danbooru": return "Danbooru Source File";
     case "konachan": return "Konachan Match";
     case "yandere": return "yande.re Match";
-    default: return "Anime Fanart Match";
+    default: return "IQDB Match";
   }
 }
 
@@ -798,11 +773,8 @@ app.post("/api/search-iqdb", async (req, res) => {
   }
 });
 
-// IQDB-backed service routes for Gelbooru, Sankaku, e-shuushuu, Zerochan, Anime-Pictures
+// IQDB-backed service routes for Zerochan and Anime-Pictures
 for (const [routePath, serviceKey] of [
-  ["/api/search-gelbooru", "gelbooru"],
-  ["/api/search-sankaku", "sankaku"],
-  ["/api/search-eshuushuu", "e-shuushuu"],
   ["/api/search-zerochan", "zerochan"],
   ["/api/search-animepictures", "anime-pictures"]
 ] as const) {
@@ -825,96 +797,6 @@ for (const [routePath, serviceKey] of [
     }
   });
 }
-
-// Proxy route for Danbooru automatic search matching (with IQDB fallback when Danbooru is Cloudflare-blocked)
-app.post("/api/search-danbooru", async (req, res) => {
-  try {
-    const { tempUrl, searchImageDataUrl } = req.body;
-    if (!tempUrl && !searchImageDataUrl) {
-      return res.status(400).json({ error: "Missing tempUrl param" });
-    }
-
-    let directBlockedOrFailed = false;
-    if (tempUrl && !isLocalhostUrl(tempUrl)) {
-      try {
-        const targetUrl = `https://danbooru.donmai.us/iqdb_queries?url=${encodeURIComponent(tempUrl)}`;
-        const result = await fetch(targetUrl, {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-          },
-          signal: AbortSignal.timeout(15000)
-        });
-
-        const html = await result.text();
-        if (result.status === 403 || html.includes("Just a moment...") || html.includes("Cloudflare") || html.includes("cloudflare")) {
-          directBlockedOrFailed = true;
-        } else if (result.status === 429 || html.includes("rate limit")) {
-          directBlockedOrFailed = true;
-        } else if (!result.ok) {
-          directBlockedOrFailed = true;
-        } else {
-          const formattedResults: any[] = [];
-          const blockRegex = /<article.*?class="(?=[^>]*\bpost-preview\b)[^>]+">([\s\S]*?)<\/article>/gs;
-          let match;
-          while ((match = blockRegex.exec(html)) !== null) {
-            const articleHtml = match[1];
-            const linkMatch = articleHtml.match(/<a class="(?=[^>]*\bpost-preview-link\b)[^>]+" href="([^"]+)"/);
-            const imgMatch = articleHtml.match(/<img.*?src="([^"]+)"/);
-
-            let width = 0, height = 0, similarity = 85;
-            const resMatch = articleHtml.match(/(\d+)x(\d+)/);
-            if (resMatch) {
-              width = parseInt(resMatch[1], 10);
-              height = parseInt(resMatch[2], 10);
-            }
-            const simMatch = articleHtml.match(/([\d.]+)%\s*similar/i);
-            if (simMatch) {
-              similarity = parseFloat(simMatch[1]);
-            }
-
-            if (linkMatch && imgMatch) {
-              let href = linkMatch[1];
-              let src = imgMatch[1];
-              if (href.startsWith("/")) href = "https://danbooru.donmai.us" + href;
-              formattedResults.push({
-                candidateUrl: href,
-                sourcePageUrl: href,
-                thumbnailUrl: src,
-                title: "Danbooru Artwork",
-                similarity,
-                width,
-                height,
-                trustedMatch: similarity >= 70,
-                resolutionText: width && height ? `${width}x${height}` : ""
-              });
-            }
-          }
-          return res.json({ success: true, results: formattedResults });
-        }
-      } catch {
-        directBlockedOrFailed = true;
-      }
-    } else {
-      directBlockedOrFailed = true;
-    }
-
-    if (directBlockedOrFailed) {
-      const iqdbPayload = await fetchIqdbShared(tempUrl || "", searchImageDataUrl);
-      if (iqdbPayload.success) {
-        return res.json({
-          success: true,
-          results: iqdbPayload.results.filter(item => item.service === "danbooru")
-        });
-      }
-      return res.json({ success: false, error: iqdbPayload.error || "cloudflare_block", results: [] });
-    }
-
-    res.json({ success: false, error: "cloudflare_block", results: [] });
-  } catch (error: any) {
-    res.json({ success: false, results: [], error: error.message });
-  }
-});
-
 
 app.post("/api/search-ascii2d", async (req, res) => {
   try {
@@ -945,7 +827,7 @@ app.post("/api/search-ascii2d", async (req, res) => {
     const blocks = html.split(/<div[^>]*class=["'][^"']*\bitem-box\b[^"']*["'][^>]*>/i).slice(1);
     for (const blockContent of blocks) {
       const imgM = blockContent.match(/<img[^>]+src="([^"]+)"/);
-      // Prefer external artwork URL (Pixiv, Twitter/X, Booru, etc.) over internal ascii2d links
+      // Prefer external artwork URL over internal ascii2d links
       const allLinks = [...blockContent.matchAll(/<a[^>]+href="(https?:\/\/[^"]+)"/g)].map(m => m[1]);
       const externalLink = allLinks.find(u => !u.includes("ascii2d.net"));
       const fallbackLink = blockContent.match(/<a[^>]+href="([^"]+)"/)?.[1] || "";
@@ -969,7 +851,7 @@ app.post("/api/search-ascii2d", async (req, res) => {
           candidateUrl: href,
           sourcePageUrl: href,
           thumbnailUrl: src,
-          title: href.includes("pixiv") ? "Pixiv Artwork Match" : "Ascii2d Index Match",
+          title: "Ascii2d Index Match",
           similarity: 80,
           width,
           height,
